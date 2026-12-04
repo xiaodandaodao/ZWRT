@@ -1,0 +1,130 @@
+name: ZWRT Build SG350H (custom: lan4 WAN / no prism)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - 'target/linux/zte/**'
+      - 'target/linux/generic/**'
+      - 'package/zte/**'
+      - 'package/fxfall/**'
+      - 'package/base-files/**'
+      - 'package/kernel/linux/modules/zte.mk'
+      - 'include/**'
+      - 'toolchain/**'
+      - 'tools/**'
+      - 'rules.mk'
+      - 'Makefile'
+      - 'feeds.conf.default'
+      - '.github/workflows/zwrt-build-sg350h.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-sg350h-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build STAR SG350H sysupgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-sg350h-${{ github.sha }}
+          restore-keys: |
+            ccache-sg350h-
+
+      - name: Cache OpenWrt downloads (dl/)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sg350h-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-sg350h-
+
+      - name: Install and update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for STAR SG350H
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_CCACHE=y
+          EOF
+          make defconfig
+
+      - name: Download all sources
+        run: |
+          make download -j$(nproc) || make download -j1
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) V=s
+
+      - name: Collect build artifacts
+        run: |
+          mkdir -p artifacts
+          cp -v bin/targets/zte/zx279133/*.bin artifacts/ 2>/dev/null || true
+          cp -v bin/targets/zte/zx279133/*.itb artifacts/ 2>/dev/null || true
+          cp -v bin/targets/zte/zx279133/sha256sums artifacts/ 2>/dev/null || true
+          ls -la artifacts/
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-firmware
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish firmware to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sg350h-custom
+          name: SG350H firmware (custom build)
+          body: |
+            ZWRT SG350H 定制固件（滚动发布，每次构建覆盖本 release）。
+
+            定制内容：
+            - LAN: lan1 (2.5G) + lan2 + lan3 -> br-lan, 192.168.10.1/24
+            - WAN: lan4 (HW port 4), DHCP client
+            - root 密码: password
+            - 已移除 luci-app-prism
+            - NPU 硬件转发 defaults: flow_offloading=1 / flow_offloading_hw=1
+              (上游 2768eb4 的 SSCH 8 队列修复已包含，实测 60MB/s CPU<5%)
+
+            上游基线：fxfall/ZWRT ${{ github.sha }}
+            触发方式：${{ github.event_name }}
+            构建时间：${{ github.event.repository.updated_at }}
+          files: |
+            artifacts/*
+          draft: false
+          prerelease: false

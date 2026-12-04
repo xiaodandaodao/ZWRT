@@ -1,0 +1,79 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# STAR SG350H network defaults (xiaodandaodao fork).
+# Applied once on first boot only; marker is kept in /etc/config/system so a
+# sysupgrade that preserves settings never overwrites the user's own choices.
+#
+# Layout (validated on hardware 2026-12-04, NPU hw offload active_wan_port=4):
+#   lan1 (2.5G, nppt) + lan2 + lan3 -> br-lan -> 192.168.10.1/24, DHCP server
+#   lan4 (SMAC3, HW port 4)         -> WAN, DHCP client
+# Password for root is set by config_generate (default "password").
+
+. /lib/functions/uci-defaults.sh
+
+case "$(board_name)" in
+	star,sg350h) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get system.@system[0].sg350h_network)" = 1 ] && exit 0
+
+# --- LAN: bridge lan1/lan2/lan3 only, static 192.168.10.1 ---
+# 02_network may have created an anonymous device section of type bridge
+# named br-lan (possibly with all four ports). Rewrite its ports in place so
+# lan4 is freed for WAN; do NOT create a second br-lan device section.
+uci -q batch <<-'EOF'
+	set network.lan='interface'
+	set network.lan.device='br-lan'
+	set network.lan.proto='static'
+	set network.lan.ipaddr='192.168.10.1'
+	set network.lan.netmask='255.255.255.0'
+	set network.lan.ip6assign='60'
+	set network.lan.multipath='off'
+EOF
+
+brdev="$(uci -q show network | grep -E "=device$" | while read -r s _; do
+	[ "$(uci -q get "${s}.name")" = "br-lan" ] && { echo "$s"; break; }
+done)"
+if [ -n "$brdev" ]; then
+	uci -q delete "${brdev}.ports"
+	uci -q add_list "${brdev}.ports=lan1"
+	uci -q add_list "${brdev}.ports=lan2"
+	uci -q add_list "${brdev}.ports=lan3"
+else
+	uci -q batch <<-'EOF'
+		add network device
+		set network.@device[-1].name='br-lan'
+		set network.@device[-1].type='bridge'
+		add_list network.@device[-1].ports='lan1'
+		add_list network.@device[-1].ports='lan2'
+		add_list network.@device[-1].ports='lan3'
+EOF
+fi
+
+# --- WAN: lan4 as DHCP client (matches hardware active_wan_port=4) ---
+uci -q batch <<-'EOF'
+	set network.WAN='interface'
+	set network.WAN.device='lan4'
+	set network.WAN.proto='dhcp'
+	set network.WAN.delegate='0'
+	set network.WAN.multipath='off'
+EOF
+
+# Ensure the WAN interface is in the firewall wan zone so fw4 creates SNAT.
+wanzone="$(uci -q show firewall | grep -E "=zone$" | while read -r s _; do
+	[ "$(uci -q get "${s}.name")" = "wan" ] && { echo "$s"; break; }
+done)"
+if [ -n "$wanzone" ]; then
+	uci -q delete "${wanzone}.network" 2>/dev/null || true
+	uci -q add_list "${wanzone}.network=wan"
+	uci -q add_list "${wanzone}.network=wan6"
+	uci -q add_list "${wanzone}.network=WAN"
+fi
+
+uci -q set system.@system[0].sg350h_network='1'
+uci -q commit network
+uci -q commit firewall
+uci -q commit system
+exit 0
