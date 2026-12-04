@@ -1,4 +1,4 @@
-name: ZWRT Build SG350H (custom: lan4 WAN / no prism)
+name: ZWRT Build SG350H custom - lan4 WAN no prism
 
 on:
   workflow_dispatch:
