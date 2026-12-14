@@ -79,6 +79,10 @@ define Device/star_sg350h
   DEVICE_MODEL := SG350H
   DEVICE_DTS := zx279133-star-sg350h
   SUPPORTED_DEVICES += star,sg350h zte,sg351-sg350-v1.1 zte,zxslc-sg351-sg350-v1_1
+  # Proxy diversion plugin is not in the upstream default package list, so the
+  # image has to carry it explicitly: without this the flashed firmware has no
+  # LuCI "代理分流" page and flowproxy never installs.
+  DEVICE_PACKAGES += luci-app-flowproxy luci-i18n-flowproxy-zh-cn
 endef
 TARGET_DEVICES += star_sg350h
 
