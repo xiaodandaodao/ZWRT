@@ -79,6 +79,8 @@ define Device/star_sg350h
   DEVICE_MODEL := SG350H
   DEVICE_DTS := zx279133-star-sg350h
   SUPPORTED_DEVICES += star,sg350h zte,sg351-sg350-v1.1 zte,zxslc-sg351-sg350-v1_1
+  # fork defaults: proxy diversion (flowproxy) + Xunlei Kuainiao speed-up guard
+  DEVICE_PACKAGES += luci-app-flowproxy luci-i18n-flowproxy-zh-cn luci-app-neokuainiao
 endef
 TARGET_DEVICES += star_sg350h
 

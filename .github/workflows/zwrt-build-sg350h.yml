@@ -1,0 +1,212 @@
+name: ZWRT Build SG350H (next defaults)
+
+# Baseline: ZWRT v4.0 (branch `next`, upstream fxfall/ZWRT).
+# Fork defaults baked into this branch so a clean flash needs no hand tuning:
+#   1. lan1 (2.5G) + lan2 -> br-lan 192.168.1.1/24 (config_generate default)
+#   2. lan3 -> proxy 192.168.2.1/24 isolated L3 segment, no DHCP
+#   3. lan4 (HW port 4) -> WAN, proto pppoe (credentials are never stored here)
+#   4. luci-app-flowproxy + luci-i18n-flowproxy-zh-cn in the image
+#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) in the image
+#   6. luci-app-prism excluded (source stays, package explicitly deselected)
+#   7. NPU offload defaults flow_offloading=1 / flow_offloading_hw=1
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - next
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/zte/**'
+      - 'package/fxfall/**'
+      - 'package/base-files/**'
+      - 'include/**'
+      - 'rules.mk'
+      - 'Makefile'
+      - 'feeds.conf.default'
+      - '.github/workflows/zwrt-build-sg350h.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-sg350h-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROFILE: star_sg350h
+
+jobs:
+  build:
+    name: Build STAR SG350H (next)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Record base revision
+        run: |
+          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='%H %ad %s' --date=iso
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-sg350h-next-${{ github.sha }}
+          restore-keys: |
+            ccache-sg350h-next-
+            ccache-sg350h-
+
+      - name: Cache OpenWrt downloads (dl/)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sg350h-next-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-sg350h-next-
+            dl-sg350h-
+
+      - name: Configure feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate SG350H .config
+        run: |
+          set -eu
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_CCACHE=y
+          # CONFIG_PACKAGE_luci-app-prism is not set
+          EOF
+          make defconfig
+          echo "--- effective target selection ---"
+          grep -E "^CONFIG_TARGET_(zte|zte_zx279133)" .config
+          grep -E "^CONFIG_TARGET_ROOTFS_(SQUASHFS|INITRAMFS)" .config || true
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y" .config \
+            || { echo "::error::profile ${PROFILE} was not selected by defconfig"; exit 1; }
+          echo "--- source defaults ---"
+          grep -n "lan) ipad" package/base-files/files/bin/config_generate
+          grep -n "DEVICE_PACKAGES +=" target/linux/zte/image/pon-onus.mk | grep -E "flowproxy|neokuainiao" \
+            || { echo "::error::device package defaults missing in pon-onus.mk"; exit 1; }
+
+      - name: Download package sources
+        run: make download -j8 || true
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" V=s > /tmp/build.log 2>&1 || {
+            echo "::error::build failed, tail of log below"
+            tail -300 /tmp/build.log
+            exit 1
+          }
+          echo "--- build finished ---"
+          tail -40 /tmp/build.log
+
+      - name: Verify customization applied
+        run: |
+          set -eu
+          M=$(ls bin/targets/zte/zx279133/*star_sg350h.manifest | head -1)
+          echo "manifest: $M"
+          echo "=== image files ==="
+          ls -lh bin/targets/zte/zx279133/
+          echo "=== sha256sums ==="
+          cat bin/targets/zte/zx279133/sha256sums || true
+          echo "=== 7-package zte-core split ==="
+          grep -E '^(zte-core|zte-client-limits|zte-wan-ports|npu-qos|sqm-npu-policy|zte-pon-tools|zte-fwslot) ' "$M" || true
+          echo "=== proxy diversion must be present ==="
+          grep -q '^luci-app-flowproxy ' "$M" || { echo "::error::luci-app-flowproxy missing from image"; exit 1; }
+          grep -q '^luci-i18n-flowproxy-zh-cn ' "$M" || { echo "::error::luci-i18n-flowproxy-zh-cn missing from image"; exit 1; }
+          echo "=== Xunlei Kuainiao must be present ==="
+          grep -q '^luci-app-neokuainiao ' "$M" || { echo "::error::luci-app-neokuainiao missing from image"; exit 1; }
+          echo "=== prism must be absent ==="
+          if grep -qi '^luci-app-prism' "$M"; then
+            echo "::error::luci-app-prism found in manifest"
+            exit 1
+          fi
+          echo "=== runtime deps of the Kuainiao guard ==="
+          grep -E '^(curl|openssl-util|ca-bundle|rpcd) ' "$M" || true
+          test -f bin/targets/zte/zx279133/zwrt-zte-zx279133-star_sg350h-squashfs-sysupgrade.bin \
+            || { echo "::error::sysupgrade image missing"; ls -l bin/targets/zte/zx279133/; exit 1; }
+          echo "=== package count ==="
+          wc -l < "$M"
+
+      - name: Collect artifacts
+        run: |
+          set -eu
+          mkdir -p out
+          cp -v bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb \
+                bin/targets/zte/zx279133/sha256sums bin/targets/zte/zx279133/*star_sg350h.manifest out/ 2>/dev/null || true
+          ls -lh out/
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-next-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-sg350h-next-${{ github.run_number }}
+          path: /tmp/build.log
+          if-no-files-found: ignore
+          retention-days: 15
+
+      - name: Publish to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sg350h-next
+          name: SG350H firmware (next v4.0 custom)
+          body: |
+            ZWRT SG350H 定制固件（next / ZWRT v4.0 基线，滚动覆盖本 release）。
+
+            定制内容：
+            - LAN: lan1 (2.5G) + lan2 -> br-lan，默认 192.168.1.1/24，DHCP 池 100-249
+            - lan3: proxy 192.168.2.1/24 独立三层口（无 DHCP）
+            - WAN: lan4（硬件 port 4），proto pppoe（不含账号密码）
+            - 专用网段 DNS: noresolv + 192.168.2.2#1053
+            - 硬件转发默认 flow_offloading=1 / flow_offloading_hw=1
+            - 内置 luci-app-flowproxy + 中文语言包（代理分流）
+            - 内置 luci-app-neokuainiao 1.3.10-r3（迅雷快鸟提速守护）
+            - luci-app-prism 不装入镜像（源码保留，构建前显式 is not set）
+            - root 密码：password（config_generate 默认，首登请立即修改）
+
+            基线：`${{ env.BASE_SHA }}`（xiaodandaodao/ZWRT next）
+            构建：GitHub Actions run #${{ github.run_number }}
+          files: out/*
+          draft: false
+          prerelease: true
