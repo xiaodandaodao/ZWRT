@@ -94,7 +94,10 @@ _Static_assert(sizeof(struct zte_seddr_info_v2) == 24,
 
 /* /dev/zx279133-ctl UAPI subset for zero-copy hardware flow & QoS status */
 #define ZTE_NPU_CTL_VERSION		2U
-#define ZTE_NPU_CTL_IOC_MAGIC		'Z'
+/* Kernel UAPI (target/linux zx279133-ctl ioctl patch) uses magic 'N'; 'Z' is
+ * the SE-DDR device. A mismatched magic makes DUMP_FLOWS fail with ENOTTY,
+ * leaving total_hw_flows stuck at 0 in the LuCI badge. */
+#define ZTE_NPU_CTL_IOC_MAGIC		'N'
 
 #define ZTE_NPU_FLOW_F_UPSTREAM		(1U << 0)
 #define ZTE_NPU_FLOW_F_LAN_ROUTED	(1U << 1)
