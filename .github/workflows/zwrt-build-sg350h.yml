@@ -7,8 +7,10 @@ name: ZWRT Build SG350H (next defaults)
 #   3. lan4 (HW port 4) -> WAN, proto pppoe (credentials are never stored here)
 #   4. luci-app-flowproxy + luci-i18n-flowproxy-zh-cn in the image
 #   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) in the image
-#   6. luci-app-prism excluded (source stays, package explicitly deselected)
-#   7. NPU offload defaults flow_offloading=1 / flow_offloading_hw=1
+#   6. luci-app-zte-mesh + zte-meshd (Mesh/EasyMesh controller, off by default)
+#   7. luci-app-zte-audit + zte-audit (NPU L7 behavior audit, off by default)
+#   8. luci-app-prism excluded (source stays, package explicitly deselected)
+#   9. NPU offload defaults flow_offloading=1 / flow_offloading_hw=1
 
 on:
   workflow_dispatch:
@@ -116,7 +118,7 @@ jobs:
             || { echo "::error::profile ${PROFILE} was not selected by defconfig"; exit 1; }
           echo "--- source defaults ---"
           grep -n "lan) ipad" package/base-files/files/bin/config_generate
-          grep -n "DEVICE_PACKAGES +=" target/linux/zte/image/pon-onus.mk | grep -E "flowproxy|neokuainiao" \
+          grep -n "DEVICE_PACKAGES +=" target/linux/zte/image/pon-onus.mk | grep -E "flowproxy|neokuainiao|zte-meshd|zte-audit" \
             || { echo "::error::device package defaults missing in pon-onus.mk"; exit 1; }
 
       - name: Download package sources
@@ -149,6 +151,11 @@ jobs:
           grep -q '^luci-i18n-flowproxy-zh-cn ' "$M" || { echo "::error::luci-i18n-flowproxy-zh-cn missing from image"; exit 1; }
           echo "=== Xunlei Kuainiao must be present ==="
           grep -q '^luci-app-neokuainiao ' "$M" || { echo "::error::luci-app-neokuainiao missing from image"; exit 1; }
+          echo "=== mesh & NPU audit packages must be present ==="
+          grep -q '^luci-app-zte-mesh ' "$M" || { echo "::error::luci-app-zte-mesh missing from image"; exit 1; }
+          grep -q '^zte-meshd ' "$M" || { echo "::error::zte-meshd missing from image"; exit 1; }
+          grep -q '^luci-app-zte-audit ' "$M" || { echo "::error::luci-app-zte-audit missing from image"; exit 1; }
+          grep -q '^zte-audit ' "$M" || { echo "::error::zte-audit missing from image"; exit 1; }
           echo "=== prism must be absent ==="
           if grep -qi '^luci-app-prism' "$M"; then
             echo "::error::luci-app-prism found in manifest"
@@ -186,13 +193,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 15
 
+      - name: Stamp release metadata
+        id: release_meta
+        run: |
+          BUILD_TIME=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S %Z (UTC+8)')
+          TAG_SUFFIX=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)
+          SHORT_SHA=${BASE_SHA:0:7}
+          echo "datetime=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "tag=sg350h-next-${TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release tag: sg350h-next-${TAG_SUFFIX} at ${BUILD_TIME} (${SHORT_SHA})"
+
       - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: sg350h-next
-          name: SG350H firmware (next v4.0 custom)
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: SG350H next v4.0 · ${{ steps.release_meta.outputs.datetime }} · ${{ steps.release_meta.outputs.short_sha }}
           body: |
-            ZWRT SG350H 定制固件（next / ZWRT v4.0 基线，滚动覆盖本 release）。
+            ZWRT SG350H 定制固件（next / ZWRT v4.0 基线）。每次构建独立新建 Release，按时间保留历史版本，不覆盖旧版本。
+
+            - **构建时间**：${{ steps.release_meta.outputs.datetime }}
+            - **基线提交**：`${{ env.BASE_SHA }}`（xiaodandaodao/ZWRT `next`）
+            - **构建记录**：GitHub Actions run #${{ github.run_number }} — https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - **固件文件**：sysupgrade.bin / initramfs.itb / manifest / sha256sums
 
             定制内容：
             - LAN: lan1 (2.5G) + lan2 -> br-lan，默认 192.168.1.1/24，DHCP 池 100-249
@@ -200,13 +223,13 @@ jobs:
             - WAN: lan4（硬件 port 4），proto pppoe（不含账号密码）
             - 专用网段 DNS: noresolv + 192.168.2.2#1053
             - 硬件转发默认 flow_offloading=1 / flow_offloading_hw=1
-            - 内置 luci-app-flowproxy + 中文语言包（代理分流）
+            - 内置 luci-app-flowproxy + luci-i18n-flowproxy-zh-cn（代理分流）
             - 内置 luci-app-neokuainiao 1.3.10-r3（迅雷快鸟提速守护）
+            - 内置 luci-app-zte-mesh + zte-meshd（Mesh/EasyMesh 控制器，默认关闭，需在 LuCI 启用）
+            - 内置 luci-app-zte-audit + zte-audit（NPU 协同 L7 行为审计，默认关闭，需在 LuCI 启用）
             - luci-app-prism 不装入镜像（源码保留，构建前显式 is not set）
             - root 密码：password（config_generate 默认，首登请立即修改）
-
-            基线：`${{ env.BASE_SHA }}`（xiaodandaodao/ZWRT next）
-            构建：GitHub Actions run #${{ github.run_number }}
           files: out/*
           draft: false
-          prerelease: true
+          prerelease: false
+          make_latest: true
