@@ -496,7 +496,11 @@ cat >> "$OUTPUT_FILE" << EOF
     chain PREROUTING_DIVERT {
         type filter hook prerouting priority mangle; policy accept;
 EOF
-[ -n "$PROBE_IFACE" ] && echo "        iifname != \"$PROBE_IFACE\" return" >> "$OUTPUT_FILE"
+# NOTE: no iifname filter here. The proxy-server interface ($PROBE_IFACE, e.g. a
+# dedicated sidecar segment like lan3) is only the *egress* towards the proxy host;
+# LAN clients arrive on another interface (e.g. br-lan). Filtering on PROBE_IFACE
+# skipped all client traffic and left every counter at 0. Loop safety is already
+# guaranteed by the proxy-server address/MAC exemptions below (as in v1).
 echo "        fib daddr type { unspec, local, anycast, multicast } return" >> "$OUTPUT_FILE"
 echo "        ct status dnat $DIRECT_VERDICT" >> "$OUTPUT_FILE"
 [ -n "$SIDECAR_MAC" ] && echo "        ether saddr $SIDECAR_MAC return" >> "$OUTPUT_FILE"
@@ -614,7 +618,6 @@ EOF
     chain DNS_HIJACK {
         type nat hook prerouting priority dstnat - 5; policy accept;
 EOF
-		[ -n "$PROBE_IFACE" ] && echo "        iifname != \"$PROBE_IFACE\" return" >> "$OUTPUT_FILE"
 		[ -n "$SIDECAR_MAC" ] && echo "        ether saddr $SIDECAR_MAC return" >> "$OUTPUT_FILE"
 		[ -n "$PROXY_SERVER_IP_ADDR" ] && echo "        ip saddr $PROXY_SERVER_IP_ADDR return" >> "$OUTPUT_FILE"
 		[ -n "$PROXY_SERVER_IPV6_ADDR" ] && echo "        ip6 saddr $PROXY_SERVER_IPV6_ADDR return" >> "$OUTPUT_FILE"
