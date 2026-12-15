@@ -1414,27 +1414,57 @@ static void save_factory_cache(const char *path, const struct zte_factory_info *
 
 static int parse_paramtag_file(const char *path, struct zte_factory_info *out)
 {
-	size_t max_read = 256 * 1024;
+	const size_t max_read = 4U * 1024U * 1024U;
+	size_t cap = 64U * 1024U, total = 0U;
 	uint8_t *buf;
-	ssize_t n;
 	int fd, ret;
 
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -errno;
-	buf = malloc(max_read);
+	buf = malloc(cap);
 	if (!buf) {
 		close(fd);
 		return -ENOMEM;
 	}
-	n = read(fd, buf, max_read);
+	for (;;) {
+		if (total == cap) {
+			uint8_t *nb;
+
+			if (cap >= max_read)
+				break;
+			cap *= 2U;
+			if (cap > max_read)
+				cap = max_read;
+			nb = realloc(buf, cap);
+			if (!nb) {
+				zte_secure_zero(buf, total);
+				free(buf);
+				close(fd);
+				return -ENOMEM;
+			}
+			buf = nb;
+		}
+		ssize_t n = read(fd, buf + total, cap - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			zte_secure_zero(buf, total);
+			free(buf);
+			close(fd);
+			return -EIO;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
 	close(fd);
-	if (n <= 0) {
+	if (total == 0U) {
 		free(buf);
 		return -EIO;
 	}
-	ret = zte_parse_paramtag_buf(buf, (size_t)n, out);
-	zte_secure_zero(buf, (size_t)n);
+	ret = zte_parse_paramtag_buf(buf, total, out);
+	zte_secure_zero(buf, total);
 	free(buf);
 	return ret;
 }
@@ -1471,7 +1501,8 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 
 	{
 		static const char * const part_names[] = {
-			"parameter tags", "parameter_tags", "tagparam", "wlan"
+			"parameter tags", "parameter_tags", "tagparam", "wlan",
+			"wlan_ext"
 		};
 		char first_idx[32] = "";
 		bool any_part = false;
@@ -1901,6 +1932,53 @@ int zte_find_active_pon_i2c_bus(int mode_hint)
 	return zte_find_pon_i2c_bus();
 }
 
+bool zte_bosa_calib_status_ok(const char *status)
+{
+	return status &&
+	       (!strcmp(status, "applied") ||
+		!strcmp(status, "already_calibrated"));
+}
+
+bool zte_bosa_is_calibrated(int bus)
+{
+	FILE *fp;
+	char line[256];
+	char status[32] = "";
+	int calib_bus = -1;
+
+	fp = fopen(ZTE_PON_CALIB_STATE, "r");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		size_t vlen;
+
+		if (!eq)
+			continue;
+		*eq++ = '\0';
+		vlen = strlen(eq);
+		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
+			eq[--vlen] = '\0';
+		if (!strcmp(line, "calib_status") && *eq) {
+			snprintf(status, sizeof(status), "%s", eq);
+		} else if (!strcmp(line, "calib_bus") && *eq) {
+			char *end;
+			long value = strtol(eq, &end, 10);
+
+			if (end != eq && !*end && value >= 0 && value < INT_MAX)
+				calib_bus = (int)value;
+		}
+	}
+	fclose(fp);
+
+	if (!zte_bosa_calib_status_ok(status))
+		return false;
+	if (bus >= 0 && calib_bus >= 0 && calib_bus != bus)
+		return false;
+	return true;
+}
+
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 {
 	int bus = -1;
@@ -1926,6 +2004,8 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 	if (bus_out)
 		*bus_out = bus;
 	if (zte_is_calib_lock_active())
+		return false;
+	if (!zte_bosa_is_calibrated(bus))
 		return false;
 
 #ifdef __linux__
