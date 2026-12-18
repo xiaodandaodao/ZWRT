@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -138,7 +139,11 @@ struct udp_tx {
 	unsigned char      qbuf[UDP_BUF_SIZE];
 };
 
-static struct nft_dedup_slot g_nft_dedup[NFT_DEDUP_SLOTS];
+/* Lives in MAP_SHARED memory so the parent and every fork()ed worker see the
+ * same entries. A per-process copy is thrown away when the worker exits, which
+ * is why a plain static array never suppressed a repeat install of an address
+ * that another worker had already pushed into nft. */
+static struct nft_dedup_slot *g_nft_dedup;
 
 /* Built-in high-traffic CN & dual-stack roots preserved in smart aaaa_filter mode */
 static const char * const g_builtin_aaaa_roots[] = {
@@ -1028,12 +1033,15 @@ static uint32_t dedup_slot_for(int af, const uint8_t raw[16])
 
 static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
+	if (!g_nft_dedup)
+		return 0;
+
 	uint32_t idx = dedup_slot_for(af, raw);
-	const struct nft_dedup_slot *s = &g_nft_dedup[idx];
+	struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	size_t n = (af == AF_INET) ? 4U : 16U;
 	if (s->af != af || memcmp(s->raw, raw, n) != 0)
 		return 0;
-	int64_t rem = s->valid_until_sec - now_m;
+	int64_t rem = __atomic_load_n(&s->valid_until_sec, __ATOMIC_ACQUIRE) - now_m;
 	int64_t min_keep = (int64_t)(ttl / 2U);
 	if (min_keep < 45)
 		min_keep = (ttl > 45U) ? 45 : (int64_t)(ttl / 2U);
@@ -1042,12 +1050,31 @@ static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64
 
 static void nft_dedup_record(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
+	if (!g_nft_dedup)
+		return;
+
 	uint32_t idx = dedup_slot_for(af, raw);
 	struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	s->af = af;
 	memset(s->raw, 0, sizeof(s->raw));
 	memcpy(s->raw, raw, (af == AF_INET) ? 4U : 16U);
-	s->valid_until_sec = now_m + (int64_t)ttl;
+	/* Publish the expiry last so a reader that observes it also observes the
+	 * af/raw pair it belongs to. A torn read only ever makes an entry look
+	 * stale, which costs one redundant install instead of a missing one. */
+	__atomic_store_n(&s->valid_until_sec, now_m + (int64_t)ttl, __ATOMIC_RELEASE);
+}
+
+/* Allocate the dedup table in shared anonymous memory. Must run before the
+ * first fork() so workers inherit the same mapping. Failure is not fatal: the
+ * service keeps working, it just stops suppressing repeat installs. */
+static int nft_dedup_init(void)
+{
+	void *p = mmap(NULL, sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS,
+		       PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return -1;
+	g_nft_dedup = p;
+	return 0;
 }
 
 static void emit_nft_family_cmds(FILE *f, const char *set_name,
@@ -1151,8 +1178,12 @@ static int apply_answers(const struct config *c, const struct answer *a, size_t 
 {
 	if (!n)
 		return 0;
-	if (run_nft_batch(c, a, n, 1) == 0)
-		return 0;
+	/* nft >= 1.0.7 refreshes an existing element's timeout in place on add,
+	 * so the leading destroy pass is redundant. It was also what forced a
+	 * second nft process whenever destroy missed an expired entry. Measured
+	 * on ZX279133 with nft 1.1.6: every nft invocation costs ~170 ms of
+	 * process startup no matter what it does, so cutting the number of calls
+	 * matters far more than anything happening inside one. */
 	return run_nft_batch(c, a, n, 0);
 }
 
@@ -1627,6 +1658,9 @@ int main(int argc, char **argv)
 		return rc ? 2 : 0;
 	}
 
+	if (nft_dedup_init() != 0)
+		fprintf(stderr, "flowproxy-dns: dedup table unavailable; repeat installs will not be suppressed\n");
+
 	umask(077);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, on_stop_sig);
@@ -1687,6 +1721,14 @@ int main(int argc, char **argv)
 				}
 			}
 			ab_runtime_refresh(&ab, c);
+			/* A reload is preceded by a full nft ruleset rebuild (the init
+			 * script applies its staged ruleset before signalling us), so
+			 * every direct-domain entry is gone. Without this reset the
+			 * dedup table would keep suppressing the very installs that
+			 * repopulate the set after the rebuild. */
+			if (g_nft_dedup)
+				memset(g_nft_dedup, 0,
+				       sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS);
 		}
 
 		ab_runtime_maybe_refresh(&ab, c);
