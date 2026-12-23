@@ -18,5 +18,9 @@ define Device/skyworth_sk-d840n
   DEVICE_DTS := zx279133-skyworth-sk-d840n
   DEVICE_DTS_CONFIG := conf@133
   SUPPORTED_DEVICES := skyworth,sk-d840n
+  # fork defaults (same set as star_sg350h): proxy diversion (flowproxy) +
+  # Xunlei Kuainiao speed-up guard + ZMesh + NPU audit
+  DEVICE_PACKAGES += luci-app-flowproxy luci-i18n-flowproxy-zh-cn luci-app-neokuainiao \
+	luci-app-zmesh luci-i18n-zmesh-zh-cn zmeshd zte-audit luci-app-zte-audit
 endef
 TARGET_DEVICES += skyworth_sk-d840n

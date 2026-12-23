@@ -1,11 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# STAR SG350H network defaults (xiaodandaodao fork).
+# STAR SG350H / Skyworth SK-D840N network defaults (xiaodandaodao fork).
 # Applied once on first boot only; marker is kept in /etc/config/system so a
 # sysupgrade that preserves settings never overwrites the user's own choices.
 #
-# Layout (production shape of this device, validated on hardware):
+# Layout (production shape, validated on SG350H hardware; SK-D840N exposes the
+# same lan1..lan4 silkscreen order, lan1 being its 2.5G RTL8226 port):
 #   lan1 (2.5G, nppt) + lan2 -> br-lan 192.168.1.1/24, DHCP pool 100..249
 #   lan3                     -> proxy  192.168.2.1/24, isolated L3 segment, no DHCP
 #   lan4 (SMAC3, HW port 4)  -> WAN    proto pppoe (credentials are NOT stored here)
@@ -26,11 +27,12 @@
 . /lib/functions/uci-defaults.sh
 
 case "$(board_name)" in
-	star,sg350h) ;;
+	star,sg350h)		network_marker='sg350h_network' ;;
+	skyworth,sk-d840n)	network_marker='sk_d840n_network' ;;
 	*) exit 0 ;;
 esac
 
-[ "$(uci -q get system.@system[0].sg350h_network)" = "1" ] && exit 0
+[ "$(uci -q get "system.@system[0].${network_marker}")" = "1" ] && exit 0
 
 # first @zone section whose name matches $1
 zone_of() {
@@ -150,7 +152,7 @@ if ! uci -q show firewall | grep -q "home-anytls"; then
 	EOF
 fi
 
-uci -q set system.@system[0].sg350h_network='1'
+uci -q set "system.@system[0].${network_marker}=1"
 uci -q commit network
 uci -q commit dhcp
 uci -q commit firewall
