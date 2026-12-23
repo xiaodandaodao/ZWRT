@@ -1,0 +1,240 @@
+name: ZWRT Build SK-D840N (next defaults)
+
+# Baseline: ZWRT v4.0 (branch `next`, upstream fxfall/ZWRT).
+# Skyworth SK-D840N (China Mobile 10G PON ONU, ZX279133, 256 MiB SPI-NAND,
+# no Wi-Fi) build with the same fork defaults as star_sg350h:
+#   1. lan1 (2.5G RTL8226) + lan2 -> br-lan 192.168.1.1/24 (DHCP 100..249)
+#   2. lan3 -> proxy 192.168.2.1/24 isolated L3 segment, no DHCP
+#   3. lan4 -> WAN, proto pppoe (credentials are never stored here)
+#   4. luci-app-flowproxy + luci-i18n-flowproxy-zh-cn in the image
+#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) in the image
+#   6. luci-app-zmesh + zmeshd + luci-i18n-zmesh-zh-cn (ZMesh/EasyMesh controller, off by default)
+#   7. luci-app-zte-audit + zte-audit (NPU L7 behavior audit, off by default)
+#   8. luci-app-prism excluded (source stays, package explicitly deselected)
+#   9. NPU offload defaults flow_offloading=1 / flow_offloading_hw=1
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - next
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/zte/**'
+      - 'package/fxfall/**'
+      - 'package/base-files/**'
+      - 'include/**'
+      - 'rules.mk'
+      - 'Makefile'
+      - 'feeds.conf.default'
+      - '.github/workflows/zwrt-build-sk-d840n.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-sk-d840n-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROFILE: skyworth_sk-d840n
+
+jobs:
+  build:
+    name: Build Skyworth SK-D840N (next)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Record base revision
+        run: |
+          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='%H %ad %s' --date=iso
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-sk-d840n-next-${{ github.sha }}
+          restore-keys: |
+            ccache-sk-d840n-next-
+            ccache-sk-d840n-
+
+      - name: Cache OpenWrt downloads (dl/)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-sk-d840n-next-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-sk-d840n-next-
+            dl-sk-d840n-
+
+      - name: Configure feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate SK-D840N .config
+        run: |
+          set -eu
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_CCACHE=y
+          # CONFIG_PACKAGE_luci-app-prism is not set
+          EOF
+          make defconfig
+          echo "--- effective target selection ---"
+          grep -E "^CONFIG_TARGET_(zte|zte_zx279133)" .config
+          grep -E "^CONFIG_TARGET_ROOTFS_(SQUASHFS|INITRAMFS)" .config || true
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y" .config \
+            || { echo "::error::profile ${PROFILE} was not selected by defconfig"; exit 1; }
+          echo "--- source defaults ---"
+          grep -n "lan) ipad" package/base-files/files/bin/config_generate
+          grep -n "DEVICE_PACKAGES +=" target/linux/zte/image/boards/community/skyworth_sk-d840n.mk \
+            | grep -E "flowproxy|neokuainiao|zmesh|zte-audit" \
+            || { echo "::error::device package defaults missing in skyworth_sk-d840n.mk"; exit 1; }
+
+      - name: Download package sources
+        run: make download -j8 || true
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" V=s > /tmp/build.log 2>&1 || {
+            echo "::error::build failed, tail of log below"
+            tail -300 /tmp/build.log
+            exit 1
+          }
+          echo "--- build finished ---"
+          tail -40 /tmp/build.log
+
+      - name: Verify customization applied
+        run: |
+          set -eu
+          M=$(ls bin/targets/zte/zx279133/*skyworth_sk-d840n.manifest | head -1)
+          echo "manifest: $M"
+          echo "=== image files ==="
+          ls -lh bin/targets/zte/zx279133/
+          echo "=== sha256sums ==="
+          cat bin/targets/zte/zx279133/sha256sums || true
+          echo "=== 7-package zte-core split ==="
+          grep -E '^(zte-core|zte-client-limits|zte-wan-ports|npu-qos|sqm-npu-policy|zte-pon-tools|zte-fwslot) ' "$M" || true
+          echo "=== proxy diversion must be present ==="
+          grep -q '^luci-app-flowproxy ' "$M" || { echo "::error::luci-app-flowproxy missing from image"; exit 1; }
+          grep -q '^luci-i18n-flowproxy-zh-cn ' "$M" || { echo "::error::luci-i18n-flowproxy-zh-cn missing from image"; exit 1; }
+          echo "=== Xunlei Kuainiao must be present ==="
+          grep -q '^luci-app-neokuainiao ' "$M" || { echo "::error::luci-app-neokuainiao missing from image"; exit 1; }
+          echo "=== mesh & NPU audit packages must be present ==="
+          grep -q '^luci-app-zmesh ' "$M" || { echo "::error::luci-app-zmesh missing from image"; exit 1; }
+          grep -q '^luci-i18n-zmesh-zh-cn ' "$M" || { echo "::error::luci-i18n-zmesh-zh-cn missing from image"; exit 1; }
+          grep -q '^zmeshd ' "$M" || { echo "::error::zmeshd missing from image"; exit 1; }
+          grep -q '^zmeshd-ir ' "$M" || { echo "::error::zmeshd-ir missing from image"; exit 1; }
+          grep -q '^zmesh-ctl ' "$M" || { echo "::error::zmesh-ctl missing from image"; exit 1; }
+          grep -q '^luci-app-zte-audit ' "$M" || { echo "::error::luci-app-zte-audit missing from image"; exit 1; }
+          grep -q '^zte-audit ' "$M" || { echo "::error::zte-audit missing from image"; exit 1; }
+          echo "=== prism must be absent ==="
+          if grep -qi '^luci-app-prism' "$M"; then
+            echo "::error::luci-app-prism found in manifest"
+            exit 1
+          fi
+          echo "=== runtime deps of the Kuainiao guard ==="
+          grep -E '^(curl|openssl-util|ca-bundle|rpcd) ' "$M" || true
+          test -f bin/targets/zte/zx279133/zwrt-zte-zx279133-skyworth_sk-d840n-squashfs-sysupgrade.bin \
+            || { echo "::error::sysupgrade image missing"; ls -l bin/targets/zte/zx279133/; exit 1; }
+          echo "=== package count ==="
+          wc -l < "$M"
+
+      - name: Collect artifacts
+        run: |
+          set -eu
+          mkdir -p out
+          cp -v bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb \
+                bin/targets/zte/zx279133/sha256sums bin/targets/zte/zx279133/*skyworth_sk-d840n.manifest out/ 2>/dev/null || true
+          ls -lh out/
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sk-d840n-next-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-sk-d840n-next-${{ github.run_number }}
+          path: /tmp/build.log
+          if-no-files-found: ignore
+          retention-days: 15
+
+      - name: Stamp release metadata
+        id: release_meta
+        run: |
+          BUILD_TIME=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S %Z (UTC+8)')
+          TAG_SUFFIX=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)
+          SHORT_SHA=${BASE_SHA:0:7}
+          echo "datetime=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "tag=sk-d840n-next-${TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release tag: sk-d840n-next-${TAG_SUFFIX} at ${BUILD_TIME} (${SHORT_SHA})"
+
+      - name: Publish to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: SK-D840N next v4.0 · ${{ steps.release_meta.outputs.datetime }} · ${{ steps.release_meta.outputs.short_sha }}
+          body: |
+            ZWRT SK-D840N 定制固件（next / ZWRT v4.0 基线，与 SG350H 同一套 fork 定制）。每次构建独立新建 Release，按时间保留历史版本，不覆盖旧版本。
+
+            - **构建时间**：${{ steps.release_meta.outputs.datetime }}
+            - **基线提交**：`${{ env.BASE_SHA }}`（xiaodandaodao/ZWRT `next`）
+            - **构建记录**：GitHub Actions run #${{ github.run_number }} — https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - **固件文件**：sysupgrade.bin / initramfs.itb / manifest / sha256sums
+
+            定制内容（与 star_sg350h 一致）：
+            - LAN: lan1 (2.5G RTL8226) + lan2 -> br-lan，默认 192.168.1.1/24，DHCP 池 100-249
+            - lan3: proxy 192.168.2.1/24 独立三层口（无 DHCP）
+            - WAN: lan4，proto pppoe（不含账号密码；PON 侧由 zte-pon-tools 管理）
+            - 专用网段 DNS: noresolv + 192.168.2.2#1053
+            - 硬件转发默认 flow_offloading=1 / flow_offloading_hw=1
+            - 内置 luci-app-flowproxy + luci-i18n-flowproxy-zh-cn（代理分流）
+            - 内置 luci-app-neokuainiao（迅雷快鸟提速守护）
+            - 内置 luci-app-zmesh + zmeshd（ZMesh/EasyMesh 控制器，默认关闭，需在 LuCI 启用）
+            - 内置 luci-app-zte-audit + zte-audit（NPU 协同 L7 行为审计，默认关闭，需在 LuCI 启用）
+            - luci-app-prism 不装入镜像（源码保留，构建前显式 is not set）
+            - root 密码：password（config_generate 默认，首登请立即修改）
+          files: out/*
+          draft: false
+          prerelease: false
+          make_latest: true
