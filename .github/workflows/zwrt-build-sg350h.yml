@@ -6,7 +6,7 @@ name: ZWRT Build SG350H (next defaults)
 #   2. lan3 -> proxy 192.168.2.1/24 isolated L3 segment, no DHCP
 #   3. lan4 (HW port 4) -> WAN, proto pppoe (credentials are never stored here)
 #   4. luci-app-flowproxy + luci-i18n-flowproxy-zh-cn in the image
-#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) in the image
+#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) from its own feed
 #   6. luci-app-zmesh + zmeshd + luci-i18n-zmesh-zh-cn (ZMesh/EasyMesh controller, off by default)
 #   7. luci-app-zte-audit + zte-audit (NPU L7 behavior audit, off by default)
 #   8. luci-app-prism excluded (source stays, package explicitly deselected)
@@ -98,6 +98,10 @@ jobs:
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          # 快鸟是独立 feed（仓库根下的 luci-app-neokuainiao/），装不上说明
+          # 插件仓库的 feed 布局被破坏，或 feeds.conf 里的地址写错了
+          test -f package/feeds/neokuainiao/luci-app-neokuainiao/Makefile \
+            || { echo "::error::Kuainiao feed not installed"; exit 1; }
 
       - name: Generate SG350H .config
         run: |
@@ -227,7 +231,7 @@ jobs:
             - 专用网段 DNS: noresolv + 192.168.2.2#1053
             - 硬件转发默认 flow_offloading=1 / flow_offloading_hw=1
             - 内置 luci-app-flowproxy + luci-i18n-flowproxy-zh-cn（代理分流）
-            - 内置 luci-app-neokuainiao 1.3.12-r1（迅雷快鸟提速守护）
+            - 内置 luci-app-neokuainiao（迅雷快鸟提速守护，独立 feed，构建时取仓库最新）
             - 内置 luci-app-zmesh + zmeshd（ZMesh/EasyMesh 控制器，替代原 zte-meshd；默认关闭，需在 LuCI 启用）
             - 内置 luci-app-zte-audit + zte-audit（NPU 协同 L7 行为审计，默认关闭，需在 LuCI 启用）
             - luci-app-prism 不装入镜像（源码保留，构建前显式 is not set）

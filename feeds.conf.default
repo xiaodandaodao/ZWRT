@@ -2,3 +2,6 @@ src-git packages https://github.com/immortalwrt/packages.git^3f37537ae8f410bd300
 src-git luci https://github.com/fxfall/luci.git^f912581d5a20b29a852572510c97b9ea853e8d51
 src-git routing https://github.com/openwrt/routing.git^bfe1c696846e6c5bf69df97d155f639879cf9729
 src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53d0919698c8aba3a9ef5
+# 迅雷快鸟：独立仓库 luci-app-NeoKuaiNiao，feed 布局（包在 luci-app-neokuainiao/ 子目录）。
+# 不 pin commit：构建时取 main 最新版，插件发版后重跑构建即可，固件里不再存副本。
+src-git neokuainiao https://github.com/xiaodandaodao/luci-app-NeoKuaiNiao.git

@@ -7,7 +7,7 @@ name: ZWRT Build SK-D840N (next defaults)
 #   2. lan3 -> proxy 192.168.2.1/24 isolated L3 segment, no DHCP
 #   3. lan4 -> WAN, proto pppoe (credentials are never stored here)
 #   4. luci-app-flowproxy + luci-i18n-flowproxy-zh-cn in the image
-#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) in the image
+#   5. luci-app-neokuainiao (Xunlei Kuainiao speed-up guard) from its own feed
 #   6. luci-app-zmesh + zmeshd + luci-i18n-zmesh-zh-cn (ZMesh/EasyMesh controller, off by default)
 #   7. luci-app-zte-audit + zte-audit (NPU L7 behavior audit, off by default)
 #   8. luci-app-prism excluded (source stays, package explicitly deselected)
@@ -99,6 +99,10 @@ jobs:
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          # 快鸟是独立 feed（仓库根下的 luci-app-neokuainiao/），装不上说明
+          # 插件仓库的 feed 布局被破坏，或 feeds.conf 里的地址写错了
+          test -f package/feeds/neokuainiao/luci-app-neokuainiao/Makefile \
+            || { echo "::error::Kuainiao feed not installed"; exit 1; }
 
       - name: Generate SK-D840N .config
         run: |
