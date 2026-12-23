@@ -14,6 +14,15 @@ msgstr ""
 msgid "Nodes"
 msgstr ""
 
+msgid "Stock FTTR Slaves"
+msgstr ""
+
+msgid "event 44 is not in the list zmesh.roompon.master_cap, so the slave would drop its answer. Set the list to the default events (0-23, 30-36, 46, one entry each) plus 44, then let the slave register again (reboot it)"
+msgstr ""
+
+msgid "timeout: a G1615 answers only the fields 6 7 9 18 19 20 23 24 33, and only if it registered again after 44 was added to master_cap"
+msgstr ""
+
 msgid "Advanced Settings"
 msgstr ""
 
@@ -1872,4 +1881,34 @@ msgid "Enable proactive Soft/Hard BTM steering (disabling keeps L0 <1ms flush an
 msgstr ""
 
 msgid "Anti-Ping-Pong Hysteresis (dB)"
+msgstr ""
+
+msgid "This device is adopted as an FTTR Sub-ONT Mesh Agent (zmeshd controller stopped to yield to the upstream Master OLT). Click the button on the right to unbind and restore standalone router mode."
+msgstr ""
+
+msgid "FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master."
+msgstr ""
+
+msgid "Re-enable FTTR Auto-Adoption"
+msgstr ""
+
+msgid "FTTR automatic adoption re-enabled; zmesh-agent will re-probe the upstream OLT"
+msgstr ""
+
+msgid "FTTR Optical Cascade (Daisy-Chain)"
+msgstr ""
+
+msgid "Allow this FTTR node to join an upstream ZWRT FTTR Master while serving downstream sub-ONTs (enables bridge STP loop protection)"
+msgstr ""
+
+msgid "Wi-Fi Hardware WOE Offload (mt7915e)"
+msgstr ""
+
+msgid "Enable mt7915e NPU zero-CPU Wi-Fi offload (changes take effect after reboot)"
+msgstr ""
+
+msgid "NPU zero-CPU Wi-Fi offload (pending reboot to apply change)"
+msgstr ""
+
+msgid "Settings saved. Reboot required for mt7915e WOE offload change to take effect."
 msgstr ""
