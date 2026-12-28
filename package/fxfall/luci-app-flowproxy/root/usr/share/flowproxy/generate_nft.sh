@@ -90,9 +90,16 @@ download_missing_list() {
 	local tmp_dl="${target}.init.$$"
 	mkdir -p "$(dirname "$target")"
 	if command -v curl >/dev/null 2>&1; then
-		curl --noproxy '*' --location --max-redirs 3 --fail --silent --show-error \
+		if ! curl --noproxy '*' --location --max-redirs 3 --fail --silent --show-error \
 			--connect-timeout 8 --max-time 25 --max-filesize 8388608 \
-			"$url" -o "$tmp_dl" || { rm -f "$tmp_dl"; return 1; }
+			"$url" -o "$tmp_dl"; then
+			# Router-local resolution may return sidecar fake-IPs for foreign
+			# mirrors; retry the initial fill through the sidecar SOCKS5 path.
+			if ! fp_fetch_via_sidecar_proxy "$url" "$tmp_dl" 8388608; then
+				rm -f "$tmp_dl"
+				return 1
+			fi
+		fi
 	else
 		wget -q -O "$tmp_dl" "$url" --timeout=15 --no-check-certificate || { rm -f "$tmp_dl"; return 1; }
 	fi
@@ -496,7 +503,11 @@ cat >> "$OUTPUT_FILE" << EOF
     chain PREROUTING_DIVERT {
         type filter hook prerouting priority mangle; policy accept;
 EOF
-[ -n "$PROBE_IFACE" ] && echo "        iifname != \"$PROBE_IFACE\" return" >> "$OUTPUT_FILE"
+# NOTE: no iifname filter here. The proxy-server interface ($PROBE_IFACE, e.g. a
+# dedicated sidecar segment like lan3) is only the *egress* towards the proxy host;
+# LAN clients arrive on another interface (e.g. br-lan). Filtering on PROBE_IFACE
+# skipped all client traffic and left every counter at 0. Loop safety is already
+# guaranteed by the proxy-server address/MAC exemptions below (as in v1).
 echo "        fib daddr type { unspec, local, anycast, multicast } return" >> "$OUTPUT_FILE"
 echo "        ct status dnat $DIRECT_VERDICT" >> "$OUTPUT_FILE"
 [ -n "$SIDECAR_MAC" ] && echo "        ether saddr $SIDECAR_MAC return" >> "$OUTPUT_FILE"
@@ -614,7 +625,6 @@ EOF
     chain DNS_HIJACK {
         type nat hook prerouting priority dstnat - 5; policy accept;
 EOF
-		[ -n "$PROBE_IFACE" ] && echo "        iifname != \"$PROBE_IFACE\" return" >> "$OUTPUT_FILE"
 		[ -n "$SIDECAR_MAC" ] && echo "        ether saddr $SIDECAR_MAC return" >> "$OUTPUT_FILE"
 		[ -n "$PROXY_SERVER_IP_ADDR" ] && echo "        ip saddr $PROXY_SERVER_IP_ADDR return" >> "$OUTPUT_FILE"
 		[ -n "$PROXY_SERVER_IPV6_ADDR" ] && echo "        ip6 saddr $PROXY_SERVER_IPV6_ADDR return" >> "$OUTPUT_FILE"

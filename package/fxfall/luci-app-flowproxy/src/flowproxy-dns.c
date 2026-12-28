@@ -1,8 +1,13 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netlink.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -12,8 +17,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -30,8 +37,10 @@
 #define SUFFIX_HASH_MASK	(SUFFIX_HASH_BUCKETS - 1U)
 #define MAX_IPS			128
 #define MAX_CACHE		8192
-#define MAX_CHILDREN		16
-#define MAX_UDP_TX		64
+#define MAX_CHILDREN		8
+#define MAX_UDP_TX		256
+#define MAX_PENDING_INSTALL	32
+#define INSTALL_BATCH_MS	30LL
 #define NFT_DEDUP_SLOTS		1024U
 #define UDP_BUF_SIZE		4096
 #define DNS_MAX_MSG		65535
@@ -138,7 +147,11 @@ struct udp_tx {
 	unsigned char      qbuf[UDP_BUF_SIZE];
 };
 
-static struct nft_dedup_slot g_nft_dedup[NFT_DEDUP_SLOTS];
+/* Lives in MAP_SHARED memory so the parent and every fork()ed worker see the
+ * same entries. A per-process copy is thrown away when the worker exits, which
+ * is why a plain static array never suppressed a repeat install of an address
+ * that another worker had already pushed into nft. */
+static struct nft_dedup_slot *g_nft_dedup;
 
 /* Built-in high-traffic CN & dual-stack roots preserved in smart aaaa_filter mode */
 static const char * const g_builtin_aaaa_roots[] = {
@@ -1028,12 +1041,15 @@ static uint32_t dedup_slot_for(int af, const uint8_t raw[16])
 
 static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
+	if (!g_nft_dedup)
+		return 0;
+
 	uint32_t idx = dedup_slot_for(af, raw);
-	const struct nft_dedup_slot *s = &g_nft_dedup[idx];
+	struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	size_t n = (af == AF_INET) ? 4U : 16U;
 	if (s->af != af || memcmp(s->raw, raw, n) != 0)
 		return 0;
-	int64_t rem = s->valid_until_sec - now_m;
+	int64_t rem = __atomic_load_n(&s->valid_until_sec, __ATOMIC_ACQUIRE) - now_m;
 	int64_t min_keep = (int64_t)(ttl / 2U);
 	if (min_keep < 45)
 		min_keep = (ttl > 45U) ? 45 : (int64_t)(ttl / 2U);
@@ -1042,12 +1058,31 @@ static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64
 
 static void nft_dedup_record(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
+	if (!g_nft_dedup)
+		return;
+
 	uint32_t idx = dedup_slot_for(af, raw);
 	struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	s->af = af;
 	memset(s->raw, 0, sizeof(s->raw));
 	memcpy(s->raw, raw, (af == AF_INET) ? 4U : 16U);
-	s->valid_until_sec = now_m + (int64_t)ttl;
+	/* Publish the expiry last so a reader that observes it also observes the
+	 * af/raw pair it belongs to. A torn read only ever makes an entry look
+	 * stale, which costs one redundant install instead of a missing one. */
+	__atomic_store_n(&s->valid_until_sec, now_m + (int64_t)ttl, __ATOMIC_RELEASE);
+}
+
+/* Allocate the dedup table in shared anonymous memory. Must run before the
+ * first fork() so workers inherit the same mapping. Failure is not fatal: the
+ * service keeps working, it just stops suppressing repeat installs. */
+static int nft_dedup_init(void)
+{
+	void *p = mmap(NULL, sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS,
+		       PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return -1;
+	g_nft_dedup = p;
+	return 0;
 }
 
 static void emit_nft_family_cmds(FILE *f, const char *set_name,
@@ -1083,6 +1118,204 @@ static void emit_nft_family_cmds(FILE *f, const char *set_name,
 		first = 0;
 	}
 	fprintf(f, " }\n");
+}
+
+/* =========================================================================
+ * Direct nftables netlink writer
+ * =========================================================================
+ * Measured on ZX279133 with nft 1.1.6: any nft run that modifies the
+ * ruleset costs ~140 ms of CPU regardless of table contents (add element
+ * 140 ms on an empty table, delete 200 ms, while `nft list set` takes
+ * 10 ms), and this nft build ships without the interactive CLI (`nft -i`
+ * answers "interactive CLI not supported in this build"), so a resident
+ * helper process is not an option. Posting the same NEWSETELEM batch to
+ * NETLINK_NETFILTER directly skips the process spawn entirely: building,
+ * sending and reaping the ACK takes about a millisecond for a hundred
+ * elements. Any failure returns -1 and the caller falls back to the nft
+ * process path (run_nft_batch). */
+#define NFT_NL_BATCH_MAX	16384U
+
+static struct nlattr *nft_nl_put(struct nlmsghdr *nlh, size_t cap, uint16_t type,
+				 const void *data, size_t len)
+{
+	size_t pos = NLMSG_ALIGN(nlh->nlmsg_len);
+	size_t end = pos + NLA_ALIGN((int)(NLA_HDRLEN + len));
+	if (end > cap)
+		return NULL;
+	struct nlattr *a = (struct nlattr *)((char *)nlh + pos);
+	a->nla_type = type;
+	a->nla_len = (uint16_t)(NLA_HDRLEN + len);
+	if (len && data)
+		memcpy((char *)a + NLA_HDRLEN, data, len);
+	nlh->nlmsg_len = (uint32_t)end;
+	return a;
+}
+
+static void nft_nl_put_end(struct nlmsghdr *nlh, struct nlattr *a)
+{
+	a->nla_len = (uint16_t)((char *)nlh + nlh->nlmsg_len - (char *)a);
+}
+
+/* NFNL_MSG_BATCH_BEGIN / NFNL_MSG_BATCH_END, both carrying an nfgenmsg. */
+static size_t nft_nl_batch_marker(char *buf, uint32_t seq, uint16_t type)
+{
+	struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+	memset(nlh, 0, NLMSG_SPACE(sizeof(struct nfgenmsg)));
+	nlh->nlmsg_len = NLMSG_LENGTH(sizeof(struct nfgenmsg));
+	nlh->nlmsg_type = type;
+	nlh->nlmsg_flags = NLM_F_REQUEST;
+	nlh->nlmsg_seq = seq;
+	struct nfgenmsg *nfg = (struct nfgenmsg *)NLMSG_DATA(nlh);
+	nfg->nfgen_family = AF_UNSPEC;
+	nfg->version = NFNETLINK_V0;
+	nfg->res_id = htons(NFNL_SUBSYS_NFTABLES);
+	return NLMSG_ALIGN(nlh->nlmsg_len);
+}
+
+/* One NFT_MSG_NEWSETELEM message holding every answer of address family af
+ * (add semantics: creates the element, or refreshes its timeout when it is
+ * already present -- same behaviour as `nft add element`). Returns the
+ * aligned message length, or 0 on overflow. */
+static size_t nft_nl_elem_msg(char *buf, size_t cap, uint32_t seq,
+			      const char *set_name, int af,
+			      const struct answer *a, size_t n)
+{
+	static const char table[] = "flowproxy";
+	struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+	memset(nlh, 0, NLMSG_SPACE(sizeof(struct nfgenmsg)));
+	nlh->nlmsg_len = NLMSG_LENGTH(sizeof(struct nfgenmsg));
+	nlh->nlmsg_type = (uint16_t)((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM);
+	nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+	nlh->nlmsg_seq = seq;
+	struct nfgenmsg *nfg = (struct nfgenmsg *)NLMSG_DATA(nlh);
+	nfg->nfgen_family = NFPROTO_INET;
+	nfg->version = NFNETLINK_V0;
+
+	if (!nft_nl_put(nlh, cap, NFTA_SET_ELEM_LIST_TABLE, table, sizeof(table)))
+		return 0;
+	if (!nft_nl_put(nlh, cap, NFTA_SET_ELEM_LIST_SET, set_name, strlen(set_name) + 1))
+		return 0;
+	struct nlattr *list = nft_nl_put(nlh, cap,
+					 (uint16_t)(NFTA_SET_ELEM_LIST_ELEMENTS | NLA_F_NESTED),
+					 NULL, 0);
+	if (!list)
+		return 0;
+
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af != af)
+			continue;
+		struct nlattr *elem = nft_nl_put(nlh, cap,
+						  (uint16_t)(NFTA_LIST_ELEM | NLA_F_NESTED), NULL, 0);
+		if (!elem)
+			return 0;
+		struct nlattr *key = nft_nl_put(nlh, cap,
+						(uint16_t)(NFTA_SET_ELEM_KEY | NLA_F_NESTED), NULL, 0);
+		if (!key)
+			return 0;
+		size_t rawlen = (af == AF_INET) ? 4U : 16U;
+		if (!nft_nl_put(nlh, cap, NFTA_DATA_VALUE, a[i].raw, rawlen))
+			return 0;
+		nft_nl_put_end(nlh, key);
+		if (a[i].ttl) {
+			uint64_t ms = htobe64((uint64_t)a[i].ttl * 1000ULL);
+			if (!nft_nl_put(nlh, cap, NFTA_SET_ELEM_TIMEOUT, &ms, sizeof(ms)))
+				return 0;
+		}
+		nft_nl_put_end(nlh, elem);
+	}
+	nft_nl_put_end(nlh, list);
+	return NLMSG_ALIGN(nlh->nlmsg_len);
+}
+
+static int nft_netlink_install(const struct config *c, const struct answer *a, size_t n)
+{
+	size_t v4 = 0, v6 = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af == AF_INET)
+			v4++;
+		else if (a[i].af == AF_INET6 && c->ipv6_set)
+			v6++;
+	}
+	if (!v4 && !v6)
+		return 0;
+
+	char buf[NFT_NL_BATCH_MAX];
+	uint32_t seq = (uint32_t)time(NULL);
+	size_t off = nft_nl_batch_marker(buf, ++seq, NFNL_MSG_BATCH_BEGIN);
+	int msgs = 0;
+
+	if (v4) {
+		size_t m = nft_nl_elem_msg(buf + off, sizeof(buf) - off, ++seq,
+					   "fp_direct_domains", AF_INET, a, n);
+		if (!m)
+			return -1;
+		off += m;
+		msgs++;
+	}
+	if (v6) {
+		size_t m = nft_nl_elem_msg(buf + off, sizeof(buf) - off, ++seq,
+					   "fp_direct_domains_v6", AF_INET6, a, n);
+		if (!m)
+			return -1;
+		off += m;
+		msgs++;
+	}
+	off += nft_nl_batch_marker(buf + off, ++seq, NFNL_MSG_BATCH_END);
+
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_nl sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(fd);
+		return -1;
+	}
+	struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	struct sockaddr_nl kern;
+	memset(&kern, 0, sizeof(kern));
+	kern.nl_family = AF_NETLINK;
+	struct iovec iov = { .iov_base = buf, .iov_len = off };
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_name = &kern;
+	msg.msg_namelen = sizeof(kern);
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+
+	int rc = 0;
+	if (sendmsg(fd, &msg, 0) < 0) {
+		rc = -1;
+	} else {
+		int acks = 0;
+		while (acks < msgs) {
+			char rbuf[1024];
+			ssize_t r = recv(fd, rbuf, sizeof(rbuf), 0);
+			if (r <= 0) {
+				rc = -1;
+				break;
+			}
+			ssize_t left = r;
+			for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf;
+			     NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+				if (h->nlmsg_type != NLMSG_ERROR)
+					continue;
+				struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(h);
+				if (e->error) {
+					rc = -1;
+					break;
+				}
+				acks++;
+			}
+			if (rc)
+				break;
+		}
+	}
+	close(fd);
+	return rc;
 }
 
 static int run_nft_batch(const struct config *c, const struct answer *a, size_t n, int use_destroy)
@@ -1151,7 +1384,15 @@ static int apply_answers(const struct config *c, const struct answer *a, size_t 
 {
 	if (!n)
 		return 0;
-	if (run_nft_batch(c, a, n, 1) == 0)
+	/* nft >= 1.0.7 refreshes an existing element's timeout in place on add,
+	 * so the leading destroy pass is redundant. It was also what forced a
+	 * second nft process whenever destroy missed an expired entry. Measured
+	 * on ZX279133 with nft 1.1.6: every nft invocation costs ~170 ms of
+	 * process startup no matter what it does, so cutting the number of calls
+	 * matters far more than anything happening inside one. Since r11 the
+	 * batch goes straight to the kernel over netlink; the nft process is only
+	 * the fallback when that fails. */
+	if (nft_netlink_install(c, a, n) == 0)
 		return 0;
 	return run_nft_batch(c, a, n, 0);
 }
@@ -1237,7 +1478,8 @@ static int install_answers(const struct config *c, const char *host,
 		if (f) {
 			set_cloexec(fileno(f));
 			for (size_t i = 0; i < n; i++)
-				fprintf(f, "%llu %s %s\n", (unsigned long long)(now + a[i].ttl), host, a[i].ip);
+				fprintf(f, "%llu %s %s\n", (unsigned long long)(now + effective[i].ttl),
+					host, a[i].ip);
 			int err = ferror(f);
 			if (fclose(f) == 0 && !err)
 				rc = 0;
@@ -1258,6 +1500,261 @@ static int install_answers(const struct config *c, const char *host,
 	free(cached);
 	close(lock);
 	return rc;
+}
+
+/* =========================================================================
+ * Coalesced Direct-Domain Install Queue (UDP fast path)
+ * =========================================================================
+ * A direct-domain answer must be present in fp_direct_domains before the
+ * reply reaches the client, otherwise the first packets of the connection
+ * are diverted to the proxy. Forking `nft -f -` synchronously inside the
+ * poll loop stalls every in-flight DNS query while nft runs. Replies that
+ * arrive within INSTALL_BATCH_MS of the previous flush are therefore held
+ * briefly and installed with one shared nft batch; the first reply after an
+ * idle period still flushes immediately, so sparse traffic keeps the
+ * original latency while bursts (e.g. one page load resolving many
+ * direct domains at once) collapse into a single fork/exec.
+ */
+struct pending_install {
+	struct sockaddr_in client_addr;
+	socklen_t          client_len;
+	char               host[254];
+	size_t             acnt;
+	struct answer     *ans;
+	unsigned char     *reply;
+	size_t             reply_len;
+};
+
+static struct pending_install *g_pending[MAX_PENDING_INSTALL];
+static size_t g_pending_count;
+static long long g_last_install_ms;
+static int g_install_flushed;
+
+static void send_reply_raw(int udp_fd, const struct sockaddr_in *addr, socklen_t alen,
+			   const unsigned char *buf, size_t len)
+{
+	if (len > 0)
+		(void)sendto(udp_fd, buf, len, MSG_NOSIGNAL, (const struct sockaddr *)addr, alen);
+}
+
+static void send_reply_or_servfail(int udp_fd, const struct sockaddr_in *addr, socklen_t alen,
+				   const unsigned char *reply, size_t reply_len, int ok)
+{
+	if (ok) {
+		send_reply_raw(udp_fd, addr, alen, reply, reply_len);
+		return;
+	}
+	unsigned char fb[UDP_BUF_SIZE];
+	size_t slen = synth_servfail(reply, reply_len, fb, sizeof(fb));
+	send_reply_raw(udp_fd, addr, alen, fb, slen);
+}
+
+static void free_pending_job(struct pending_install *job)
+{
+	if (!job)
+		return;
+	free(job->ans);
+	free(job->reply);
+	free(job);
+}
+
+static void flush_pending_installs(const struct config *c, int udp_fd)
+{
+	if (!g_pending_count)
+		return;
+	int64_t now_sec = mono_sec();
+	g_install_flushed = 1;
+
+	int lock = cache_lock();
+	size_t count = 0;
+	struct record *cached = (lock >= 0) ? cache_read(c, &count) : NULL;
+	if (lock < 0 || !cached) {
+		if (lock >= 0)
+			close(lock);
+		for (size_t j = 0; j < g_pending_count; j++) {
+			struct pending_install *job = g_pending[j];
+			send_reply_or_servfail(udp_fd, &job->client_addr, job->client_len,
+					       job->reply, job->reply_len, 0);
+			free_pending_job(job);
+			g_pending[j] = NULL;
+		}
+		g_pending_count = 0;
+		g_last_install_ms = mono_ms();
+		return;
+	}
+
+	uint64_t now = (uint64_t)time(NULL);
+	size_t total = 0;
+	for (size_t j = 0; j < g_pending_count; j++)
+		total += g_pending[j]->acnt;
+	struct answer *combined = calloc(total ? total : 1, sizeof(*combined));
+	size_t ncombined = 0;
+	int ok = 1;
+
+	if (!combined) {
+		ok = 0;
+	} else {
+		for (size_t j = 0; j < g_pending_count; j++) {
+			struct pending_install *job = g_pending[j];
+			struct answer *a = job->ans;
+			for (size_t i = 0; i < job->acnt; i++) {
+				uint64_t new_exp = now + a[i].ttl;
+				size_t match_idx = count;
+				for (size_t k = 0; k < count; k++) {
+					if (cached[k].af == a[i].af && !strcmp(cached[k].ip, a[i].ip)) {
+						if (cached[k].expiry > now + a[i].ttl)
+							a[i].ttl = (uint32_t)(cached[k].expiry - now);
+						if (!strcmp(cached[k].host, job->host))
+							match_idx = k;
+					}
+				}
+				if (match_idx < count) {
+					if (cached[match_idx].expiry < new_exp)
+						cached[match_idx].expiry = new_exp;
+				} else if (count < MAX_CACHE) {
+					strcpy(cached[count].host, job->host);
+					strcpy(cached[count].ip, a[i].ip);
+					cached[count].af = a[i].af;
+					cached[count].expiry = new_exp;
+					count++;
+				}
+				/* Deduplicate IPs across jobs before touching nftables */
+				size_t k;
+				for (k = 0; k < ncombined; k++) {
+					if (combined[k].af == a[i].af &&
+					    !memcmp(combined[k].raw, a[i].raw, sizeof(a[i].raw)))
+						break;
+				}
+				if (k < ncombined) {
+					if (combined[k].ttl < a[i].ttl)
+						combined[k].ttl = a[i].ttl;
+				} else {
+					combined[ncombined++] = a[i];
+				}
+			}
+		}
+
+		/* One cache append for the whole batch */
+		struct stat st;
+		int wrc = -1;
+		const char *cpath = get_cache_path();
+		if ((!stat(cpath, &st) && st.st_size > 1048576) || count >= MAX_CACHE) {
+			char cnew[512];
+			snprintf(cnew, sizeof(cnew), "%s.new", cpath);
+			FILE *f = fopen(cnew, "w");
+			if (f) {
+				set_cloexec(fileno(f));
+				for (size_t i = 0; i < count; i++)
+					fprintf(f, "%llu %s %s\n", (unsigned long long)cached[i].expiry,
+						cached[i].host, cached[i].ip);
+				int err = ferror(f);
+				if (fclose(f) == 0 && !err && rename(cnew, cpath) == 0)
+					wrc = 0;
+				else
+					unlink(cnew);
+			}
+		} else {
+			FILE *f = fopen(cpath, "a");
+			if (f) {
+				set_cloexec(fileno(f));
+				for (size_t j = 0; j < g_pending_count; j++) {
+					struct pending_install *job = g_pending[j];
+					for (size_t i = 0; i < job->acnt; i++)
+						fprintf(f, "%llu %s %s\n",
+							(unsigned long long)(now + job->ans[i].ttl),
+							job->host, job->ans[i].ip);
+				}
+				int err = ferror(f);
+				if (fclose(f) == 0 && !err)
+					wrc = 0;
+			}
+		}
+
+		ok = (wrc == 0 && apply_answers(c, combined, ncombined) == 0);
+		if (ok) {
+			for (size_t i = 0; i < ncombined; i++) {
+				if (combined[i].af == AF_INET6 && !c->ipv6_set)
+					continue;
+				nft_dedup_record(combined[i].af, combined[i].raw,
+						 combined[i].ttl, now_sec);
+			}
+		}
+		free(combined);
+	}
+
+	for (size_t j = 0; j < g_pending_count; j++) {
+		struct pending_install *job = g_pending[j];
+		send_reply_or_servfail(udp_fd, &job->client_addr, job->client_len,
+				       job->reply, job->reply_len, ok);
+		free_pending_job(job);
+		g_pending[j] = NULL;
+	}
+	g_pending_count = 0;
+	g_last_install_ms = mono_ms();
+	free(cached);
+	close(lock);
+}
+
+/* Called when an upstream reply for a direct domain carries fresh answers.
+ * Replies immediately when nothing needs installing, otherwise queues the
+ * job and flushes now (idle) or at the batch deadline (burst). */
+static void enqueue_direct_install(const struct config *c, int udp_fd,
+				   const struct sockaddr_in *client, socklen_t cl,
+				   const char *host, const struct answer *a, size_t n,
+				   const unsigned char *reply, size_t reply_len)
+{
+	if (!n || !valid_host(host)) {
+		send_reply_raw(udp_fd, client, cl, reply, reply_len);
+		return;
+	}
+
+	long long now_m = mono_ms();
+	int64_t now_sec = mono_sec();
+	int all_fresh = 1;
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af == AF_INET6 && !c->ipv6_set)
+			continue;
+		if (!nft_dedup_is_fresh(a[i].af, a[i].raw, a[i].ttl, now_sec)) {
+			all_fresh = 0;
+			break;
+		}
+	}
+	if (all_fresh) {
+		send_reply_raw(udp_fd, client, cl, reply, reply_len);
+		return;
+	}
+
+	struct pending_install *job = g_pending_count < MAX_PENDING_INSTALL
+		? calloc(1, sizeof(*job)) : NULL;
+	if (job) {
+		job->ans = malloc(n * sizeof(*job->ans));
+		job->reply = malloc(reply_len ? reply_len : 1);
+		if (!job->ans || !job->reply) {
+			free(job->ans);
+			free(job->reply);
+			free(job);
+			job = NULL;
+		}
+	}
+	if (!job) {
+		/* Queue full or OOM: fall back to the synchronous path */
+		int ok = (install_answers(c, host, a, n, 1) == 0);
+		send_reply_or_servfail(udp_fd, client, cl, reply, reply_len, ok);
+		return;
+	}
+
+	job->client_addr = *client;
+	job->client_len = cl;
+	snprintf(job->host, sizeof(job->host), "%.253s", host);
+	job->acnt = n;
+	memcpy(job->ans, a, n * sizeof(*job->ans));
+	job->reply_len = reply_len;
+	memcpy(job->reply, reply, reply_len);
+	g_pending[g_pending_count++] = job;
+
+	if (g_pending_count >= MAX_PENDING_INSTALL || !g_install_flushed ||
+	    now_m - g_last_install_ms >= INSTALL_BATCH_MS)
+		flush_pending_installs(c, udp_fd);
 }
 
 /* =========================================================================
@@ -1388,9 +1885,8 @@ static ssize_t resolve_blocking_query(const struct config *c, struct ab_runtime 
 		size_t count = 0;
 		if (extract_answers(r, (size_t)n, a, &count) != 0)
 			return -1;
-		/* Cache/nft install is best-effort: never turn a valid direct
-		 * upstream answer into SERVFAIL if nftables is temporarily busy. */
-		(void)install_answers(c, host, a, count, 0);
+		if (install_answers(c, host, a, count, 0) != 0)
+			return -1;
 	}
 	return n;
 }
@@ -1628,6 +2124,9 @@ int main(int argc, char **argv)
 		return rc ? 2 : 0;
 	}
 
+	if (nft_dedup_init() != 0)
+		fprintf(stderr, "flowproxy-dns: dedup table unavailable; repeat installs will not be suppressed\n");
+
 	umask(077);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, on_stop_sig);
@@ -1688,6 +2187,14 @@ int main(int argc, char **argv)
 				}
 			}
 			ab_runtime_refresh(&ab, c);
+			/* A reload is preceded by a full nft ruleset rebuild (the init
+			 * script applies its staged ruleset before signalling us), so
+			 * every direct-domain entry is gone. Without this reset the
+			 * dedup table would keep suppressing the very installs that
+			 * repopulate the set after the rebuild. */
+			if (g_nft_dedup)
+				memset(g_nft_dedup, 0,
+				       sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS);
 		}
 
 		ab_runtime_maybe_refresh(&ab, c);
@@ -1695,6 +2202,8 @@ int main(int argc, char **argv)
 
 		/* Expire timed-out in-flight UDP transactions */
 		long long now = mono_ms();
+		if (g_pending_count && now - g_last_install_ms >= INSTALL_BATCH_MS)
+			flush_pending_installs(c, udp);
 		long long next_exp = now + 500LL;
 		struct pollfd pfds[2 + MAX_UDP_TX];
 		int tx_map[2 + MAX_UDP_TX];
@@ -1728,6 +2237,12 @@ int main(int argc, char **argv)
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			tx_map[nfds++] = (int)i;
+		}
+
+		if (g_pending_count) {
+			long long pend_dl = g_last_install_ms + INSTALL_BATCH_MS;
+			if (pend_dl < next_exp)
+				next_exp = pend_dl;
 		}
 
 		int wait_ms = (int)(next_exp - now);
@@ -1816,33 +2331,26 @@ int main(int argc, char **argv)
 				}
 			}
 
-			int ok = 1;
 			if (tx->is_direct) {
 				struct answer ans[MAX_IPS];
 				size_t acnt = 0;
-				if (extract_answers(rep_buf, (size_t)rn, ans, &acnt) != 0)
-					ok = 0;
-				else if (install_answers(c, tx->qname, ans, acnt, 1) != 0) {
-					static time_t last_nft_warn;
-					time_t now_warn = time(NULL);
-					if (now_warn - last_nft_warn >= 30) {
-						last_nft_warn = now_warn;
-						fprintf(stderr,
-							"flowproxy-dns: nft set update failed for %s (serving DNS answer)\n",
-							tx->qname[0] ? tx->qname : "<unknown>");
-					}
+				if (extract_answers(rep_buf, (size_t)rn, ans, &acnt) != 0) {
+					size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
+					if (slen > 0)
+						(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+							     (struct sockaddr *)&tx->client_addr, tx->client_len);
+				} else {
+					/* Reply is sent by the installer: immediately when no
+					 * nft update is needed, else after the shared batch. */
+					enqueue_direct_install(c, udp, &tx->client_addr, tx->client_len,
+							       tx->qname, ans, acnt, rep_buf, (size_t)rn);
 				}
+				udp_tx_close(tx);
+				continue;
 			}
 
-			if (!ok) {
-				size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
-				if (slen > 0)
-					(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
-						     (struct sockaddr *)&tx->client_addr, tx->client_len);
-			} else {
-				(void)sendto(udp, rep_buf, (size_t)rn, MSG_NOSIGNAL,
-					     (struct sockaddr *)&tx->client_addr, tx->client_len);
-			}
+			(void)sendto(udp, rep_buf, (size_t)rn, MSG_NOSIGNAL,
+				     (struct sockaddr *)&tx->client_addr, tx->client_len);
 			udp_tx_close(tx);
 		}
 
@@ -1981,6 +2489,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (g_pending_count)
+		flush_pending_installs(c, udp);
 	unlink(get_ready_path());
 	for (size_t i = 0; i < MAX_UDP_TX; i++)
 		udp_tx_close(&tx_pool[i]);

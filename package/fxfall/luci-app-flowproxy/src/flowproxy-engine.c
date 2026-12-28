@@ -1215,6 +1215,23 @@ static void parse_kv_token(const char *hay, const char *key, char *out, size_t c
 	}
 }
 
+static uint32_t npu_flowtable_hw_count(void)
+{
+	FILE *f = fopen("/proc/net/nf_flowtable_summary", "r");
+	char line[512];
+	uint32_t hw = 0;
+
+	if (!f)
+		return 0;
+	if (fgets(line, sizeof(line), f)) {
+		const char *p = strstr(line, " hw=");
+		if (p)
+			hw = (uint32_t)strtoul(p + 4, NULL, 10);
+	}
+	fclose(f);
+	return hw;
+}
+
 static int cmd_npu_status(void)
 {
 	char offload_buf[1024];
@@ -1247,6 +1264,13 @@ static int cmd_npu_status(void)
 			ddr_flows = freq.total_ddr;
 		}
 		close(ctl_fd);
+	}
+	/* Fallback for kernels without the ctl DUMP_FLOWS ioctl: report the
+	 * hardware-offloaded flow count exposed by the flowtable core. */
+	if (zcam_flows == 0U && ddr_flows == 0U) {
+		uint32_t hw = npu_flowtable_hw_count();
+		if (hw)
+			zcam_flows = hw;
 	}
 
 	const char *ab_storage = "none";

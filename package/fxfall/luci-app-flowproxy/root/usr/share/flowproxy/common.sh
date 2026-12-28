@@ -137,6 +137,26 @@ apply_github_proxy() {
 	esac
 }
 
+# Download a URL through the sidecar SOCKS5 listener when the router itself
+# cannot reach the mirror (e.g. split-interface topologies where the router's
+# own resolver returns sidecar fake-IPs for foreign domains).
+fp_fetch_via_sidecar_proxy() {
+	local url="$1" out="$2" max_bytes="${3:-8388608}"
+	local proxy_ip socks_port
+	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" 2>/dev/null || true)
+	socks_port=$(uci -q get "$UCI_CONFIG.global.health_socks_port" 2>/dev/null || true)
+	case "$socks_port" in ''|*[!0-9]*) socks_port=7890 ;; esac
+	[ -n "$proxy_ip" ] || return 1
+	command -v curl >/dev/null 2>&1 || return 1
+	# socks5h resolves the hostname on the sidecar: the router's own resolver
+	# returns fake-IP for foreign domains, so router-local downloads cannot
+	# reach GitHub/list mirrors over the WAN path directly.
+	curl --proto '=http,https' --location --max-redirs 4 \
+		--fail --silent --show-error --connect-timeout 8 --max-time 60 \
+		--max-filesize "$max_bytes" \
+		--socks5-hostname "$proxy_ip:$socks_port" "$url" -o "$out"
+}
+
 fp_sanitize_elements() {
 	local stype="$1"
 	shift

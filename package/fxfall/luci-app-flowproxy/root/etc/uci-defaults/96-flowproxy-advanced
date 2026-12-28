@@ -21,9 +21,9 @@ for item in \
 	proxy_server_dns_port:53 \
 	device_fallback_enabled:1 \
 	device_probe_mode:arp \
-	node_fallback_enabled:0 \
+	node_fallback_enabled:1 \
 	health_socks_port:7890 \
-	health_interval:5 \
+	health_interval:60 \
 	health_timeout:5 \
 	health_failures:3 \
 	health_successes:2 \

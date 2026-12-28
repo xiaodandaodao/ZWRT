@@ -109,6 +109,11 @@ download_url_to() {
 				--max-filesize "$max_bytes" "$url" -o "$out"; then
 				return 0
 			fi
+			# Fallback path for split-interface sidecar topologies (router WAN
+			# cannot resolve/fetch foreign mirrors locally).
+			if fp_fetch_via_sidecar_proxy "$url" "$out" "$max_bytes"; then
+				return 0
+			fi
 		elif command -v uclient-fetch >/dev/null 2>&1; then
 			if uclient-fetch -q -T 30 -O "$out" "$url"; then
 				local sz
