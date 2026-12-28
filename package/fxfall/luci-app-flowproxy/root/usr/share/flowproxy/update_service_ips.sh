@@ -92,23 +92,6 @@ curl_supports_http() {
 	[ "$_FP_CURL_HTTP" = "1" ]
 }
 
-fetch_via_sidecar_proxy() {
-	local url="$1" out="$2" max_bytes="${3:-8388608}"
-	local proxy_ip socks_port
-	proxy_ip=$(uci -q get flowproxy.global.proxy_server_ip_addr 2>/dev/null || true)
-	socks_port=$(uci -q get flowproxy.global.health_socks_port 2>/dev/null || true)
-	case "$socks_port" in ''|*[!0-9]*) socks_port=7890 ;; esac
-	[ -n "$proxy_ip" ] || return 1
-	command -v curl >/dev/null 2>&1 || return 1
-	# socks5h resolves the hostname on the sidecar: the router's own resolver
-	# returns fake-IP for foreign domains, so router-local downloads cannot
-	# reach GitHub/list mirrors over the WAN path directly.
-	curl --proto '=http,https' --location --max-redirs 4 \
-		--fail --silent --show-error --connect-timeout 8 --max-time 60 \
-		--max-filesize "$max_bytes" \
-		--socks5-hostname "$proxy_ip:$socks_port" "$url" -o "$out"
-}
-
 download_url_to() {
 	local raw_url="$1" out="$2" max_bytes="${3:-8388608}"
 	local url attempt=0
@@ -124,11 +107,6 @@ download_url_to() {
 			if curl --noproxy '*' --proto '=http,https' --location --max-redirs 4 \
 				--fail --silent --show-error --connect-timeout 10 --max-time 50 \
 				--max-filesize "$max_bytes" "$url" -o "$out"; then
-				return 0
-			fi
-			# Fallback path for split-interface sidecar topologies (router WAN
-			# cannot resolve/fetch foreign mirrors locally).
-			if fetch_via_sidecar_proxy "$url" "$out" "$max_bytes"; then
 				return 0
 			fi
 		elif command -v uclient-fetch >/dev/null 2>&1; then

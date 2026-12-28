@@ -12,7 +12,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -31,7 +30,7 @@
 #define SUFFIX_HASH_MASK	(SUFFIX_HASH_BUCKETS - 1U)
 #define MAX_IPS			128
 #define MAX_CACHE		8192
-#define MAX_CHILDREN		8
+#define MAX_CHILDREN		16
 #define MAX_UDP_TX		64
 #define NFT_DEDUP_SLOTS		1024U
 #define UDP_BUF_SIZE		4096
@@ -139,11 +138,7 @@ struct udp_tx {
 	unsigned char      qbuf[UDP_BUF_SIZE];
 };
 
-/* Lives in MAP_SHARED memory so the parent and every fork()ed worker see the
- * same entries. A per-process copy is thrown away when the worker exits, which
- * is why a plain static array never suppressed a repeat install of an address
- * that another worker had already pushed into nft. */
-static struct nft_dedup_slot *g_nft_dedup;
+static struct nft_dedup_slot g_nft_dedup[NFT_DEDUP_SLOTS];
 
 /* Built-in high-traffic CN & dual-stack roots preserved in smart aaaa_filter mode */
 static const char * const g_builtin_aaaa_roots[] = {
@@ -1033,15 +1028,12 @@ static uint32_t dedup_slot_for(int af, const uint8_t raw[16])
 
 static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
-	if (!g_nft_dedup)
-		return 0;
-
 	uint32_t idx = dedup_slot_for(af, raw);
-	struct nft_dedup_slot *s = &g_nft_dedup[idx];
+	const struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	size_t n = (af == AF_INET) ? 4U : 16U;
 	if (s->af != af || memcmp(s->raw, raw, n) != 0)
 		return 0;
-	int64_t rem = __atomic_load_n(&s->valid_until_sec, __ATOMIC_ACQUIRE) - now_m;
+	int64_t rem = s->valid_until_sec - now_m;
 	int64_t min_keep = (int64_t)(ttl / 2U);
 	if (min_keep < 45)
 		min_keep = (ttl > 45U) ? 45 : (int64_t)(ttl / 2U);
@@ -1050,31 +1042,12 @@ static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64
 
 static void nft_dedup_record(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
 {
-	if (!g_nft_dedup)
-		return;
-
 	uint32_t idx = dedup_slot_for(af, raw);
 	struct nft_dedup_slot *s = &g_nft_dedup[idx];
 	s->af = af;
 	memset(s->raw, 0, sizeof(s->raw));
 	memcpy(s->raw, raw, (af == AF_INET) ? 4U : 16U);
-	/* Publish the expiry last so a reader that observes it also observes the
-	 * af/raw pair it belongs to. A torn read only ever makes an entry look
-	 * stale, which costs one redundant install instead of a missing one. */
-	__atomic_store_n(&s->valid_until_sec, now_m + (int64_t)ttl, __ATOMIC_RELEASE);
-}
-
-/* Allocate the dedup table in shared anonymous memory. Must run before the
- * first fork() so workers inherit the same mapping. Failure is not fatal: the
- * service keeps working, it just stops suppressing repeat installs. */
-static int nft_dedup_init(void)
-{
-	void *p = mmap(NULL, sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS,
-		       PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	if (p == MAP_FAILED)
-		return -1;
-	g_nft_dedup = p;
-	return 0;
+	s->valid_until_sec = now_m + (int64_t)ttl;
 }
 
 static void emit_nft_family_cmds(FILE *f, const char *set_name,
@@ -1178,12 +1151,8 @@ static int apply_answers(const struct config *c, const struct answer *a, size_t 
 {
 	if (!n)
 		return 0;
-	/* nft >= 1.0.7 refreshes an existing element's timeout in place on add,
-	 * so the leading destroy pass is redundant. It was also what forced a
-	 * second nft process whenever destroy missed an expired entry. Measured
-	 * on ZX279133 with nft 1.1.6: every nft invocation costs ~170 ms of
-	 * process startup no matter what it does, so cutting the number of calls
-	 * matters far more than anything happening inside one. */
+	if (run_nft_batch(c, a, n, 1) == 0)
+		return 0;
 	return run_nft_batch(c, a, n, 0);
 }
 
@@ -1419,8 +1388,9 @@ static ssize_t resolve_blocking_query(const struct config *c, struct ab_runtime 
 		size_t count = 0;
 		if (extract_answers(r, (size_t)n, a, &count) != 0)
 			return -1;
-		if (install_answers(c, host, a, count, 0) != 0)
-			return -1;
+		/* Cache/nft install is best-effort: never turn a valid direct
+		 * upstream answer into SERVFAIL if nftables is temporarily busy. */
+		(void)install_answers(c, host, a, count, 0);
 	}
 	return n;
 }
@@ -1658,9 +1628,6 @@ int main(int argc, char **argv)
 		return rc ? 2 : 0;
 	}
 
-	if (nft_dedup_init() != 0)
-		fprintf(stderr, "flowproxy-dns: dedup table unavailable; repeat installs will not be suppressed\n");
-
 	umask(077);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, on_stop_sig);
@@ -1721,14 +1688,6 @@ int main(int argc, char **argv)
 				}
 			}
 			ab_runtime_refresh(&ab, c);
-			/* A reload is preceded by a full nft ruleset rebuild (the init
-			 * script applies its staged ruleset before signalling us), so
-			 * every direct-domain entry is gone. Without this reset the
-			 * dedup table would keep suppressing the very installs that
-			 * repopulate the set after the rebuild. */
-			if (g_nft_dedup)
-				memset(g_nft_dedup, 0,
-				       sizeof(struct nft_dedup_slot) * NFT_DEDUP_SLOTS);
 		}
 
 		ab_runtime_maybe_refresh(&ab, c);
@@ -1861,9 +1820,18 @@ int main(int argc, char **argv)
 			if (tx->is_direct) {
 				struct answer ans[MAX_IPS];
 				size_t acnt = 0;
-				if (extract_answers(rep_buf, (size_t)rn, ans, &acnt) != 0 ||
-				    install_answers(c, tx->qname, ans, acnt, 1) != 0)
+				if (extract_answers(rep_buf, (size_t)rn, ans, &acnt) != 0)
 					ok = 0;
+				else if (install_answers(c, tx->qname, ans, acnt, 1) != 0) {
+					static time_t last_nft_warn;
+					time_t now_warn = time(NULL);
+					if (now_warn - last_nft_warn >= 30) {
+						last_nft_warn = now_warn;
+						fprintf(stderr,
+							"flowproxy-dns: nft set update failed for %s (serving DNS answer)\n",
+							tx->qname[0] ? tx->qname : "<unknown>");
+					}
+				}
 			}
 
 			if (!ok) {
