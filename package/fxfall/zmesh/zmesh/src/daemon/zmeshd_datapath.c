@@ -159,6 +159,17 @@ void zmeshd_datapath_close(struct zmeshd_datapath *dp)
 	}
 }
 
+bool zmeshd_datapath_is_wds_if(const char *ifname)
+{
+	if (!ifname || !ifname[0])
+		return false;
+	return strstr(ifname, ".sta") != NULL ||
+	       strncasecmp(ifname, "wds", 3U) == 0 ||
+	       strstr(ifname, "-wds") != NULL ||
+	       strstr(ifname, "_wds") != NULL ||
+	       strncasecmp(ifname, "apcli", 5U) == 0;
+}
+
 bool zmeshd_datapath_is_pure_local_ap_if(const char *ifname)
 {
 	if (!ifname || !ifname[0])
@@ -210,7 +221,7 @@ bool zmeshd_datapath_lookup_fdb_port(struct zmeshd_datapath *dp, const struct zm
 				     char *ifname_out, size_t ifname_cap)
 {
 	char path[256];
-	struct zmesh_br_fdb_rec recs[64];
+	struct zmesh_br_fdb_rec recs[32];
 	int fd;
 	ssize_t n;
 

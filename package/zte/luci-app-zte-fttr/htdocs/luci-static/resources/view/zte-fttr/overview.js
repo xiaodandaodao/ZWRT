@@ -4,15 +4,61 @@
 'require poll';
 'require ui';
 'require zte-fttr.api as api';
+'require zte-fttr.floorplan as fpview';
 
 return view.extend({
 	busy: false,
 	refreshSeq: 0,
 	selectedSn: '',
+	_floorplan: null,
+	_fpDragging: false,
 
 	load: function() {
 		api.ensureCss();
-		return api.getDashboard();
+		var self = this;
+		self._floorplan = null;
+		return Promise.all([
+			api.getDashboard(),
+			(typeof L !== 'undefined' && typeof L.require === 'function')
+				? L.require('zmesh.floorplan').then(function(mod) {
+					self._floorplan = mod || null;
+					if (mod && typeof mod.hydrateStore === 'function') {
+						return L.require('zmesh.api').then(function(zapi) {
+							if (zapi && typeof zapi.ensureTopoStore === 'function')
+								return zapi.ensureTopoStore();
+						}).catch(function() {});
+					}
+				}).catch(function() {
+					self._floorplan = null;
+				})
+				: Promise.resolve()
+		]).then(function(res) {
+			return res[0];
+		});
+	},
+
+	/* Floor-plan card shares the zmesh plan and position store; hidden when zmesh is absent */
+	floorplanCard: function(data, container) {
+		var self = this;
+		if (!this._floorplan)
+			return '';
+		try {
+			return fpview.renderCard({
+				floorplan: this._floorplan,
+				data: data,
+				openOnu: function(onu) {
+					if (!onu)
+						return;
+					self.selectedSn = onu.sn;
+					self.openOnuModal(onu, container);
+				},
+				onDragChange: function(active) {
+					self._fpDragging = !!active;
+				}
+			}) || '';
+		} catch (e) {
+			return '';
+		}
 	},
 
 	openOnuModal: function(onu, container) {
@@ -45,7 +91,7 @@ return view.extend({
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, [ onu.sn ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, [ (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')' ]) ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, [ '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm), api.opticalFixMark(onu) ]) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, [ '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm, onu.online) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm, onu.online), api.opticalFixMark(onu) ]) ]),
 					(onu.online && webUrl) ? E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '管理页面'),
 						E('a', { 'href': webUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'style': 'font-family:var(--zfttr-mono);' }, [ webUrl ]) ]) : '',
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
@@ -142,8 +188,8 @@ return view.extend({
 				E('td', {}, [ o.model || '-' ]),
 				E('td', {}, api.pill(tone, (!o.blocked && o.state === 'OFFLINE') ? api.offlineText(o.offline_reason) : o.state)),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
-				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
-				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm, o.online)), api.opticalFixMark(o) ]),
+				E('td', {}, api.fmtDbm(o.olt_rx_dbm, o.online)),
 				E('td', {}, [
 					E('button', {
 						'type': 'button',
@@ -238,6 +284,7 @@ return view.extend({
 					])
 				])
 			]),
+			self.floorplanCard(data, container),
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
 					E('h3', { 'class': 'zfttr-title' }, '端到端光纤分光节点拓扑图（' + (up.mode || 'GPON').toUpperCase() + ' 上行 + FTTR 下行）'),
@@ -269,7 +316,7 @@ return view.extend({
 	},
 
 	refresh: function(container) {
-		if (this.busy)
+		if (this.busy || this._fpDragging)
 			return Promise.resolve();
 		var seq = ++this.refreshSeq;
 		var self = this;

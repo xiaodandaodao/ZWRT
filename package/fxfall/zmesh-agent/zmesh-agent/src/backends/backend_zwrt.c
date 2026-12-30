@@ -24,7 +24,8 @@
 #include <linux/ioctl.h>
 #endif
 
-#define ZWRT_MAX_IFACES 16U
+/* Leave the original local interface budget available alongside every AC slot. */
+#define ZWRT_MAX_IFACES (16U + ZMESH_MAX_RADIOS * ZMESH_WIRE_MAX_AC_VAPS)
 #define ZWRT_MAX_BSS    (1U + ZMESH_MAX_EXTRA_BSS)
 #define ZWRT_MAX_RANGES 4U
 
@@ -94,7 +95,8 @@ struct zwrt_live {
 struct zwrt_iface_cfg {
 	char uci_name[32];
 	char device[24];
-	char network[24];
+	bool network_seen;
+	bool non_lan;
 	char mode[16];
 	char ssid[36];
 	char encryption[24];
@@ -106,6 +108,7 @@ struct zwrt_iface_cfg {
 	char ieee80211k[4];     /* "" when absent, as the next one */
 	char bss_transition[4];
 	char acl[20];           /* our zmesh_acl, see acl_mark() */
+	bool ac_managed;
 	bool disabled;
 };
 
@@ -119,6 +122,7 @@ static bool     g_root_commands;   /* host test: run commands in a root prefix *
 /* Off-stack scratch buffers to stay far below -Wframe-larger-than=1536 */
 static struct zwrt_radio_cfg g_radios[ZMESH_MAX_RADIOS];
 static struct zwrt_iface_cfg g_ifaces[ZWRT_MAX_IFACES];
+static size_t g_n_ifaces;
 static char g_file_buf[16384];
 static char g_out_buf[16384];
 static char g_cmd_buf[65536];
@@ -261,7 +265,9 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 	*n_radios = 0U;
 	*n_ifaces = 0U;
 	memset(g_radios, 0, sizeof(g_radios));
-	memset(g_ifaces, 0, sizeof(g_ifaces));
+	/* Only the previously populated entries need clearing between probes. */
+	memset(g_ifaces, 0, g_n_ifaces * sizeof(g_ifaces[0]));
+	g_n_ifaces = 0U;
 
 	build_path(path, sizeof(path), "/etc/config/wireless");
 	fp = fopen(path, "r");
@@ -299,6 +305,17 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			} else {
 				cur_kind = 0;
 			}
+			continue;
+		}
+		/* UCI exports a single network as either a scalar or a list.
+		 * Missing network keeps the legacy default. Multiple networks
+		 * must never receive the main LAN profile or its MAC policy. */
+		if (cur_kind == 2 && ic > 0U && strcmp(tok2, "network") == 0 &&
+		    (strcmp(tok1, "option") == 0 || strcmp(tok1, "list") == 0)) {
+			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
+
+			vi->non_lan = vi->network_seen || (rest[0] && strcmp(rest, "lan") != 0);
+			vi->network_seen = true;
 			continue;
 		}
 		if (strcmp(tok1, "list") == 0) {
@@ -340,8 +357,6 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
 			if (strcmp(tok2, "device") == 0)
 				(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
-			else if (strcmp(tok2, "network") == 0)
-				(void)snprintf(vi->network, sizeof(vi->network), "%.23s", rest);
 			else if (strcmp(tok2, "mode") == 0)
 				(void)snprintf(vi->mode, sizeof(vi->mode), "%.15s", rest);
 			else if (strcmp(tok2, "ssid") == 0)
@@ -362,12 +377,15 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 				(void)snprintf(vi->ft_psk_gen, sizeof(vi->ft_psk_gen), "%.3s", rest);
 			else if (strcmp(tok2, "zmesh_acl") == 0)
 				(void)snprintf(vi->acl, sizeof(vi->acl), "%.19s", rest);
+			else if (strcmp(tok2, "zmesh_managed") == 0)
+				vi->ac_managed = (strcmp(rest, "1") == 0);
 			else if (strcmp(tok2, "disabled") == 0)
 				vi->disabled = (strcmp(rest, "1") == 0);
 		}
 	}
 	fclose(fp);
 	*n_radios = rc;
+	g_n_ifaces = ic;
 	*n_ifaces = ic;
 }
 
@@ -1233,8 +1251,13 @@ static bool lookup_phy_mac(size_t idx, const char *phy, uint8_t sub, uint8_t mac
 
 static bool is_lan_ap(const struct zwrt_iface_cfg *vi)
 {
-	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 &&
-	       (!vi->network[0] || strcmp(vi->network, "lan") == 0);
+	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 && !vi->non_lan;
+}
+
+/* AC_VAP_PLAN owns each managed profile, even when it shares the main LAN. */
+static bool is_main_ap(const struct zwrt_iface_cfg *vi)
+{
+	return is_lan_ap(vi) && !vi->ac_managed;
 }
 
 #define CHANS_5GL 0xFFULL	/* zmesh_chan_bit() of channels 36-64 */
@@ -1502,13 +1525,19 @@ static void sta_line(char *line, void *arg)
 		sp->auth = (strstr(p + 11U, "yes") != NULL);
 	} else if (strncmp(p, "associated:", 11U) == 0) {
 		sp->assoc = (strstr(p + 11U, "yes") != NULL);
-	} else if (strncmp(p, "signal avg:", 11U) == 0 ||
-		   (strncmp(p, "signal:", 7U) == 0 && !sp->avg)) {
-		v = strtol(strchr(p, ':') + 1, NULL, 10);
+	} else if (strncmp(p, "signal:", 7U) == 0) {
+		/* Prefer instantaneous signal for timely roaming; signal avg lags while walking */
+		v = strtol(p + 7U, NULL, 10);
 		if (v < 0L && v >= -120L) {
 			cur->rssi_dbm = (int8_t)v;
 			cur->rcpi = zwrt_dbm_to_rcpi(cur->rssi_dbm);
-			sp->avg = (p[6] == ' ');
+			sp->avg = true;
+		}
+	} else if (strncmp(p, "signal avg:", 11U) == 0 && !sp->avg) {
+		v = strtol(p + 11U, NULL, 10);
+		if (v < 0L && v >= -120L) {
+			cur->rssi_dbm = (int8_t)v;
+			cur->rcpi = zwrt_dbm_to_rcpi(cur->rssi_dbm);
 		}
 	} else if (strncmp(p, "tx bitrate:", 11U) == 0) {
 		v = strtol(p + 11U, NULL, 10);
@@ -1706,7 +1735,7 @@ static bool radio_has_uplink(size_t i)
 	size_t j;
 
 	/* As configured: also while a reload has taken the interface away */
-	for (j = 0U; j < ZWRT_MAX_IFACES && !g_radios[i].disabled; ++j) {
+	for (j = 0U; j < g_n_ifaces && !g_radios[i].disabled; ++j) {
 		if (strcmp(g_ifaces[j].device, g_radios[i].uci_name) == 0 &&
 		    !g_ifaces[j].disabled && (strcmp(g_ifaces[j].mode, "sta") == 0 ||
 					      strcmp(g_ifaces[j].mode, "mesh") == 0))
@@ -2037,26 +2066,26 @@ static void uci_rename_opt(const char *sec, const char *from, const char *to)
 }
 
 /* The MAC list on one AP; the user's own filter is kept as zmesh_acl_* */
-static void write_acl(const struct zwrt_iface_cfg *vi, const struct zmesh_wsc_acl *acl)
+static void write_acl(const char *sec, bool marked, const struct zmesh_wsc_acl *acl)
 {
 	char mode_k[64], list_k[64], mark_k[64], mark[20], mac[18];
 	uint8_t i;
 
-	(void)snprintf(mode_k, sizeof(mode_k), "wireless.%.31s.macfilter", vi->uci_name);
-	(void)snprintf(list_k, sizeof(list_k), "wireless.%.31s.maclist", vi->uci_name);
-	(void)snprintf(mark_k, sizeof(mark_k), "wireless.%.31s.zmesh_acl", vi->uci_name);
+	(void)snprintf(mode_k, sizeof(mode_k), "wireless.%.31s.macfilter", sec);
+	(void)snprintf(list_k, sizeof(list_k), "wireless.%.31s.maclist", sec);
+	(void)snprintf(mark_k, sizeof(mark_k), "wireless.%.31s.zmesh_acl", sec);
 	acl_mark(acl, mark);
-	if (vi->acl[0]) {
+	if (marked) {
 		uci_del_k(mode_k);
 		uci_del_k(list_k);
 	} else {
-		uci_rename_opt(vi->uci_name, "macfilter", "zmesh_acl_macfilter");
-		uci_rename_opt(vi->uci_name, "maclist", "zmesh_acl_maclist");
+		uci_rename_opt(sec, "macfilter", "zmesh_acl_macfilter");
+		uci_rename_opt(sec, "maclist", "zmesh_acl_maclist");
 	}
 	if (!mark[0]) {
 		uci_del_k(mark_k);
-		uci_rename_opt(vi->uci_name, "zmesh_acl_macfilter", "macfilter");
-		uci_rename_opt(vi->uci_name, "zmesh_acl_maclist", "maclist");
+		uci_rename_opt(sec, "zmesh_acl_macfilter", "macfilter");
+		uci_rename_opt(sec, "zmesh_acl_maclist", "maclist");
 		return;
 	}
 	uci_set_kv(mode_k, acl->policy == ZMESH_WSC_ACL_ALLOW ? "allow" : "deny");
@@ -2152,13 +2181,9 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			strip_quotes(rest);
 			if (strcmp(tok2, "wifi-iface") == 0) {
 				(void)snprintf(cur_sec, sizeof(cur_sec), "%.31s", rest);
-				for (i = 0U; i < ZWRT_MAX_IFACES; ++i) {
-					if (!g_ifaces[i].uci_name[0])
-						continue;
-					if (strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
-					    strcmp(g_ifaces[i].mode, "ap") == 0 &&
-					    (g_ifaces[i].network[0] == '\0' ||
-					     strcmp(g_ifaces[i].network, "lan") == 0) &&
+				for (i = 0U; i < g_n_ifaces; ++i) {
+					if (is_main_ap(&g_ifaces[i]) &&
+					    strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
 					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
 								    intent->band_mask)) {
 						in_target_iface = true;
@@ -2238,7 +2263,8 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t timeout_sec,
 							const char *token)
 {
-	char pend_path[160], bak_path[160], dst_path[256], now_tok[64];
+	char pend_path[160], bak_path[160], net_bak_path[160];
+	char dst_path[256], net_dst_path[256], now_tok[64];
 	pid_t pid;
 
 	if (g_dry_run || timeout_sec == 0U)
@@ -2247,7 +2273,10 @@ static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t
 		       g_work_dir, (unsigned)tx_id);
 	(void)snprintf(bak_path, sizeof(bak_path), "%.95s/zwrt-wireless.bak.%u",
 		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(net_bak_path, sizeof(net_bak_path), "%.95s/zwrt-network.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
 	build_path(dst_path, sizeof(dst_path), "/etc/config/wireless");
+	build_path(net_dst_path, sizeof(net_dst_path), "/etc/config/network");
 
 	pid = fork();
 	if (pid < 0)
@@ -2263,7 +2292,7 @@ static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t
 		if (grand > 0)
 			_exit(0);
 
-		/* FG-ZRM-47: Close inherited stdio pipes so 45s timer never hangs parent pipes */
+		/* FG-ZRM-47: Close inherited stdio pipes so 45s/60s timer never hangs parent pipes */
 		devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) {
 			(void)dup2(devnull, STDIN_FILENO);
@@ -2275,12 +2304,26 @@ static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t
 		(void)sleep(timeout_sec);
 		if (read_small_file(pend_path, now_tok, sizeof(now_tok)) &&
 		    strcmp(now_tok, token) == 0) {
-			(void)copy_file_raw(bak_path, dst_path);
+			bool had_wifi = copy_file_raw(bak_path, dst_path);
+			bool had_net  = copy_file_raw(net_bak_path, net_dst_path);
 			(void)unlink(pend_path);
 			(void)unlink(bak_path);
+			(void)unlink(net_bak_path);
 			if (g_root_prefix[0] == '\0') {
-				char *av[3] = { ZWRT_WIFI_CMD, "reload", NULL };
-				execvp(av[0], av);
+				if (had_net) {
+					pid_t np = fork();
+					if (np == 0) {
+						char *nav[3] = { "/etc/init.d/network", "reload", NULL };
+						execvp(nav[0], nav);
+						_exit(127);
+					}
+					if (np > 0)
+						(void)waitpid(np, NULL, 0);
+				}
+				if (had_wifi) {
+					char *av[3] = { ZWRT_WIFI_CMD, "reload", NULL };
+					execvp(av[0], av);
+				}
 			}
 		}
 		_exit(0);
@@ -2301,7 +2344,8 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	char acl[20];
 	char src_path[256], bak_path[160], pend_path[160];
 	char token[64];
-	bool radio_write;
+	bool radio_write, acl_target = false;
+	size_t acl_changed = 0U;
 	uint16_t dm_sec;
 
 	if (!intent || !intent->ssid[0])
@@ -2331,6 +2375,14 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
 				continue;
+			/* The MAC list is shared by LAN APs, including the AC's VAPs. */
+			if (intent->acl.present) {
+				acl_target = true;
+				if (strcmp(vi->acl, acl) != 0)
+					acl_changed++;
+			}
+			if (vi->ac_managed)
+				continue;
 			matched++;
 			if (strcmp(vi->ssid, intent->ssid) != 0 ||
 			    strcmp(vi->encryption, enc) != 0 ||
@@ -2341,7 +2393,6 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			    (want_ft && strcasecmp(vi->mobility_domain, want_md_s) != 0) ||
 			    (want_ft && want_sae && (strcmp(vi->ft_psk_gen, "0") != 0 || strcmp(vi->r0kh, want_r0) != 0)) ||
 			    (!want_ft && (vi->r0kh[0] != '\0' || vi->mobility_domain[0] != '\0')) ||
-			    (intent->acl.present && strcmp(vi->acl, acl) != 0) ||
 			    vi->disabled) {
 				changed++;
 			}
@@ -2352,12 +2403,12 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		live_update(n_rad);
 	radios = plan_radios(&intent->radio_cfg, n_rad, &radio_write);
 
-	if (matched == 0U && !radio_write) {
+	if (matched == 0U && !acl_target && !radio_write) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz, "zwrt: no matching ap wifi-iface");
 		return ZMESH_ERR_NOENT;
 	}
-	if (changed == 0U && !radio_write) {
+	if (changed == 0U && !acl_changed && !radio_write) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz,
 				       "zwrt: idempotent skip (ssid=%s enc=%s matched=%zu)",
@@ -2386,7 +2437,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	}
 
 	if (g_root_prefix[0] != '\0' && !g_root_commands) {
-		if (!rewrite_sandbox_wireless(intent, n_rad, enc))
+		if (changed && !rewrite_sandbox_wireless(intent, n_rad, enc))
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
@@ -2400,12 +2451,17 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 		g_uci_failed = false;
 		write_radio_plan(n_rad);
-		for (i = 0U; i < n_if && changed > 0U; ++i) {
+		for (i = 0U; i < n_if && (changed || acl_changed); ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 			char key_buf[80];
 			if (!is_lan_ap(vi))
 				continue;
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+				continue;
+
+			if (acl_changed && strcmp(vi->acl, acl) != 0)
+				write_acl(vi->uci_name, vi->acl[0] != 0, &intent->acl);
+			if (!changed || vi->ac_managed)
 				continue;
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
@@ -2423,8 +2479,6 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			uci_set_kv(key_buf, intent->roam_11k ? "1" : "0");
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.bss_transition", vi->uci_name);
 			uci_set_kv(key_buf, intent->roam_11v ? "1" : "0");
-			if (intent->acl.present && strcmp(vi->acl, acl) != 0)
-				write_acl(vi, &intent->acl);
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.r0kh", vi->uci_name);
 			uci_del_k(key_buf);
@@ -2475,7 +2529,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				return ZMESH_ERR_IO;
 			}
 			/* Only markers of ours went away: nothing to reload for */
-			if (changed + radios > 0U) {
+			if (changed + acl_changed + radios > 0U) {
 				spawn_exec_detached(av_reload);
 				live_expire();
 			}
@@ -2488,16 +2542,16 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 	if (log_buf && log_sz > 0U) {
 		(void)snprintf(log_buf, log_sz,
-			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu radios=%zu%s",
+			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu radios=%zu acl=%zu%s",
 			       intent->ssid, enc, (unsigned)intent->band_mask,
-			       changed, matched, radios, g_dry_run ? " (dry-run)" : "");
+			       changed, matched, radios, acl_changed, g_dry_run ? " (dry-run)" : "");
 	}
 	return ZMESH_OK;
 }
 
 static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz)
 {
-	char pend_path[160], bak_path[160];
+	char pend_path[160], bak_path[160], net_bak_path[160];
 
 	if (tx_id == 0U) {
 		/* Whatever is still pending, from before a restart of the agent */
@@ -2506,7 +2560,8 @@ static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz
 
 		while (d && (de = readdir(d)) != NULL) {
 			if (strncmp(de->d_name, "zwrt-tx-pending.", 16U) != 0 &&
-			    strncmp(de->d_name, "zwrt-wireless.bak.", 18U) != 0)
+			    strncmp(de->d_name, "zwrt-wireless.bak.", 18U) != 0 &&
+			    strncmp(de->d_name, "zwrt-network.bak.", 17U) != 0)
 				continue;
 			(void)snprintf(pend_path, sizeof(pend_path), "%.95s/%.40s",
 				       g_work_dir, de->d_name);
@@ -2520,8 +2575,11 @@ static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz
 		       g_work_dir, (unsigned)tx_id);
 	(void)snprintf(bak_path, sizeof(bak_path), "%.95s/zwrt-wireless.bak.%u",
 		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(net_bak_path, sizeof(net_bak_path), "%.95s/zwrt-network.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
 	(void)unlink(pend_path);
 	(void)unlink(bak_path);
+	(void)unlink(net_bak_path);
 	if (log_buf && log_sz > 0U)
 		(void)snprintf(log_buf, log_sz, "zwrt: 2pc confirmed tx=%u", (unsigned)tx_id);
 	return ZMESH_OK;
@@ -2529,19 +2587,31 @@ static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz
 
 static zmesh_err_t zwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
 {
-	char pend_path[160], bak_path[160], dst_path[256];
+	char pend_path[160], bak_path[160], net_bak_path[160];
+	char dst_path[256], net_dst_path[256];
+	bool ok_wifi, ok_net;
 
 	(void)snprintf(pend_path, sizeof(pend_path), "%.95s/zwrt-tx-pending.%u",
 		       g_work_dir, (unsigned)tx_id);
 	(void)snprintf(bak_path, sizeof(bak_path), "%.95s/zwrt-wireless.bak.%u",
 		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(net_bak_path, sizeof(net_bak_path), "%.95s/zwrt-network.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
 	build_path(dst_path, sizeof(dst_path), "/etc/config/wireless");
+	build_path(net_dst_path, sizeof(net_dst_path), "/etc/config/network");
 
-	if (!copy_file_raw(bak_path, dst_path))
+	ok_wifi = copy_file_raw(bak_path, dst_path);
+	ok_net  = copy_file_raw(net_bak_path, net_dst_path);
+	if (!ok_wifi && !ok_net)
 		return ZMESH_ERR_NOENT;
 	(void)unlink(pend_path);
 	(void)unlink(bak_path);
-	{
+	(void)unlink(net_bak_path);
+	if (ok_net) {
+		char *av_net[3] = { "/etc/init.d/network", "reload", NULL };
+		spawn_exec_detached(av_net);
+	}
+	if (ok_wifi) {
 		char *av_reload[3] = { ZWRT_WIFI_CMD, "reload", NULL };
 		spawn_exec_detached(av_reload);
 		live_expire();
@@ -3081,7 +3151,7 @@ static zmesh_err_t zwrt_sync_neighbors(const struct zmesh_nr_entry_ir *entries,
 	return (failed > 0U) ? ZMESH_ERR_IO : ZMESH_OK;
 }
 
-/* The roaming options as they are configured, once a controller has set them */
+/* After a restart, M2 needs the roaming options of the main profile. */
 static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 {
 	size_t n_rad = 0U, n_if = 0U, i;
@@ -3090,7 +3160,7 @@ static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 	for (i = 0U; i < n_if; ++i) {
 		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 
-		if (!is_lan_ap(vi) || !vi->ieee80211k[0] || !vi->bss_transition[0])
+		if (!is_main_ap(vi) || !vi->ieee80211k[0] || !vi->bss_transition[0])
 			continue;
 		out->roam_11k = vi->ieee80211k[0] == '1';
 		out->roam_11v = vi->bss_transition[0] == '1';
@@ -3101,26 +3171,957 @@ static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 	return false;
 }
 
+/* ======================================================================
+ * v3.1 M3 Enterprise AC Execution Plane (802.1Q Multi-VAP, DSA Port VLAN
+ * with brforward Uplink Anti-Lockout FG-AC-05, and QoS Rate Limit)
+ * ====================================================================== */
+
+static struct zmesh_port_ir g_zwrt_ac_ports[ZMESH_MAX_PORTS];
+static char g_zwrt_ac_net_buf[16384];
+static char g_zwrt_ac_wifi_buf[16384];
+
+static bool zwrt_is_safe_ifname(const char *s)
+{
+	size_t i;
+
+	if (!s || !s[0])
+		return false;
+	for (i = 0U; s[i]; ++i) {
+		unsigned char c = (unsigned char)s[i];
+		if (i >= 15U)
+			return false;
+		if (!isalnum(c) && c != '.' && c != '_' && c != '-')
+			return false;
+	}
+	return true;
+}
+
+static __attribute__((noinline)) void zwrt_arm_ac_2pc_snapshot(uint32_t tx_id,
+							       char token_out[64])
+{
+	static uint32_t ac_tok_seq;
+	char w_src[256], n_src[256], w_bak[160], n_bak[160], pend[160];
+	FILE *pf;
+
+	token_out[0] = '\0';
+	if (tx_id == 0U || g_dry_run)
+		return;
+	(void)mkdir(g_work_dir, 0755);
+	build_path(w_src, sizeof(w_src), "/etc/config/wireless");
+	build_path(n_src, sizeof(n_src), "/etc/config/network");
+	(void)snprintf(w_bak, sizeof(w_bak), "%.95s/zwrt-wireless.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(n_bak, sizeof(n_bak), "%.95s/zwrt-network.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(pend, sizeof(pend), "%.95s/zwrt-tx-pending.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)copy_file_raw(w_src, w_bak);
+	(void)copy_file_raw(n_src, n_bak);
+	(void)snprintf(token_out, 64U, "ac_tx=%u %u.%llu.%u",
+		       (unsigned)tx_id, (unsigned)getpid(),
+		       (unsigned long long)zmesh_mono_ms(),
+		       (unsigned)++ac_tok_seq);
+	pf = fopen(pend, "wb");
+	if (pf) {
+		fprintf(pf, "%s\n", token_out);
+		fclose(pf);
+	}
+}
+
+static const char *zwrt_ac_akm_enc(uint8_t akm_mask, const char *pass)
+{
+	if (!pass || !pass[0] || akm_mask == ZMESH_AKM_OPEN)
+		return "none";
+	if (akm_mask == ZMESH_AKM_SAE)
+		return "sae";
+	if (akm_mask == ZMESH_AKM_PSK2)
+		return "psk2+ccmp";
+	return "sae-mixed";
+}
+
+static __attribute__((noinline)) size_t zwrt_strip_uci_prefix_sections(const char *path,
+					     const char *p1, const char *p2,
+					     char *dst, size_t dst_cap)
+{
+	FILE *fp;
+	char line[256];
+	size_t off = 0U;
+	bool skip = false;
+
+	dst[0] = '\0';
+	fp = fopen(path, "r");
+	if (!fp)
+		return 0U;
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line;
+		char t1[32], t2[32], t3[96];
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		t1[0] = t2[0] = t3[0] = '\0';
+		if (sscanf(p, "%31s %31s %95[^\n]", t1, t2, t3) >= 2 &&
+		    strcmp(t1, "config") == 0) {
+			strip_quotes(t3);
+			skip = (p1 && strncmp(t3, p1, strlen(p1)) == 0) ||
+			       (p2 && strncmp(t3, p2, strlen(p2)) == 0);
+		}
+		if (!skip && off + strlen(line) + 1U < dst_cap)
+			off += (size_t)snprintf(dst + off, dst_cap - off, "%s", line);
+	}
+	fclose(fp);
+	return off;
+}
+
+static void zwrt_add_unique_vid(uint16_t *vids, size_t *cnt, size_t cap, uint16_t vid)
+{
+	size_t i;
+
+	if (vid == 0U || vid > 4094U || *cnt >= cap)
+		return;
+	for (i = 0U; i < *cnt; ++i) {
+		if (vids[i] == vid)
+			return;
+	}
+	vids[(*cnt)++] = vid;
+}
+
+static __attribute__((noinline)) zmesh_err_t
+zwrt_apply_ac_port_vlan(const uint8_t ctrl_mac[6],
+			const struct zmesh_ext_ac_port_vlan_msg *pv,
+			char *log_buf, size_t log_sz)
+{
+	char uplink_if[16] = "";
+	char resolved_if[ZMESH_WIRE_MAX_AC_PORTS][16];
+	uint16_t vids[32];
+	size_t vid_cnt = 0U, n_ports = 0U, i, j, v;
+	uint16_t mgmt_vid, dm_sec;
+	char token[64];
+
+	if (!pv || pv->port_count > ZMESH_WIRE_MAX_AC_PORTS)
+		return ZMESH_ERR_INVAL;
+
+	mgmt_vid = pv->mgmt_vid ? pv->mgmt_vid : 1U;
+	if (mgmt_vid > 4094U)
+		return ZMESH_ERR_INVAL;
+
+	(void)zwrt_detect_backhaul(ctrl_mac, uplink_if, sizeof(uplink_if));
+	(void)zwrt_probe_ports(g_zwrt_ac_ports, ZMESH_MAX_PORTS, &n_ports);
+
+	memset(resolved_if, 0, sizeof(resolved_if));
+	zwrt_add_unique_vid(vids, &vid_cnt, 32U, mgmt_vid);
+
+	/* FG-AC-05: Hard Uplink Anti-Lockout Verification BEFORE touching disk */
+	for (i = 0U; i < (size_t)pv->port_count; ++i) {
+		const struct zmesh_wire_ac_port_vlan *pe = &pv->ports[i];
+		bool is_uplink = false;
+		const char *ifn = pe->ifname;
+
+		if (pe->mode > 2U || pe->tagged_count > 8U || pe->pvid > 4094U)
+			return ZMESH_ERR_INVAL;
+		if (!ifn[0]) {
+			for (j = 0U; j < n_ports; ++j) {
+				if (g_zwrt_ac_ports[j].slot == pe->port_slot) {
+					ifn = g_zwrt_ac_ports[j].ifname;
+					break;
+				}
+			}
+		}
+		if (!zwrt_is_safe_ifname(ifn))
+			return ZMESH_ERR_INVAL;
+		(void)snprintf(resolved_if[i], sizeof(resolved_if[i]), "%.15s", ifn);
+
+		if (uplink_if[0] && (strcmp(ifn, uplink_if) == 0 ||
+		    (strcmp(uplink_if, "pon") == 0 && strcmp(ifn, "fttr0") == 0)))
+			is_uplink = true;
+		for (j = 0U; j < n_ports; ++j) {
+			if (strcmp(g_zwrt_ac_ports[j].ifname, ifn) == 0 &&
+			    g_zwrt_ac_ports[j].is_uplink)
+				is_uplink = true;
+		}
+		if (is_uplink) {
+			uint16_t eff_pvid = pe->pvid ? pe->pvid : 1U;
+			if (pe->poe_admin == 2U) {
+				if (log_buf && log_sz > 0U)
+					(void)snprintf(log_buf, log_sz,
+						       "zwrt: FG-AC-05 reject PoE off on uplink %s", ifn);
+				return ZMESH_ERR_INVAL;
+			}
+			if (pe->mode != 0U && eff_pvid != mgmt_vid) {
+				if (log_buf && log_sz > 0U)
+					(void)snprintf(log_buf, log_sz,
+						       "zwrt: FG-AC-05 reject uplink %s pvid=%u != mgmt_vid=%u",
+						       ifn, (unsigned)eff_pvid, (unsigned)mgmt_vid);
+				return ZMESH_ERR_INVAL;
+			}
+		}
+		if (pe->mode != 0U && pe->pvid > 0U)
+			zwrt_add_unique_vid(vids, &vid_cnt, 32U, pe->pvid);
+		if (pe->mode == 2U) {
+			for (j = 0U; j < (size_t)pe->tagged_count; ++j) {
+				if (pe->tagged_vids[j] < 2U || pe->tagged_vids[j] > 4094U)
+					return ZMESH_ERR_INVAL;
+				zwrt_add_unique_vid(vids, &vid_cnt, 32U, pe->tagged_vids[j]);
+			}
+		}
+	}
+
+	zwrt_arm_ac_2pc_snapshot(pv->tx_id, token);
+
+	if (no_commands()) {
+		char net_path[256];
+		size_t off;
+		FILE *fp;
+
+		if (g_dry_run)
+			return ZMESH_OK;
+		build_path(net_path, sizeof(net_path), "/etc/config/network");
+		off = zwrt_strip_uci_prefix_sections(net_path, "zmesh_pvbv_", NULL,
+						     g_zwrt_ac_net_buf, sizeof(g_zwrt_ac_net_buf));
+		for (v = 0U; v < vid_cnt; ++v) {
+			uint16_t vid = vids[v];
+			bool up_added = false;
+
+			off += (size_t)snprintf(g_zwrt_ac_net_buf + off,
+						sizeof(g_zwrt_ac_net_buf) - off,
+						"\nconfig bridge-vlan 'zmesh_pvbv_%u'\n"
+						"\toption device '%s'\n"
+						"\toption vlan '%u'\n",
+						(unsigned)vid, g_bridge, (unsigned)vid);
+			if (uplink_if[0] && zwrt_is_safe_ifname(uplink_if)) {
+				off += (size_t)snprintf(g_zwrt_ac_net_buf + off,
+							sizeof(g_zwrt_ac_net_buf) - off,
+							"\tlist ports '%s:%s'\n",
+							uplink_if,
+							(vid == mgmt_vid) ? "u*" : "t");
+				up_added = true;
+			}
+			for (i = 0U; i < (size_t)pv->port_count; ++i) {
+				const struct zmesh_wire_ac_port_vlan *pe = &pv->ports[i];
+				uint16_t eff_pvid = pe->pvid ? pe->pvid : mgmt_vid;
+
+				if (up_added && strcmp(resolved_if[i], uplink_if) == 0)
+					continue;
+				if (pe->mode == 0U) {
+					if (vid == mgmt_vid)
+						off += (size_t)snprintf(g_zwrt_ac_net_buf + off,
+									sizeof(g_zwrt_ac_net_buf) - off,
+									"\tlist ports '%s:u*'\n",
+									resolved_if[i]);
+				} else if (eff_pvid == vid) {
+					off += (size_t)snprintf(g_zwrt_ac_net_buf + off,
+								sizeof(g_zwrt_ac_net_buf) - off,
+								"\tlist ports '%s:u*'\n",
+								resolved_if[i]);
+				} else if (pe->mode == 2U) {
+					for (j = 0U; j < (size_t)pe->tagged_count; ++j) {
+						if (pe->tagged_vids[j] == vid) {
+							off += (size_t)snprintf(
+								g_zwrt_ac_net_buf + off,
+								sizeof(g_zwrt_ac_net_buf) - off,
+								"\tlist ports '%s:t'\n",
+								resolved_if[i]);
+							break;
+						}
+					}
+				}
+			}
+		}
+		fp = fopen(net_path, "wb");
+		if (!fp)
+			return ZMESH_ERR_IO;
+		(void)fwrite(g_zwrt_ac_net_buf, 1U, off, fp);
+		if (fclose(fp) != 0)
+			return ZMESH_ERR_IO;
+	} else {
+		g_uci_failed = false;
+		for (v = 0U; v < vid_cnt; ++v) {
+			uint16_t vid = vids[v];
+			char kbuf[80], vbuf[32];
+			bool up_added = false;
+
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_pvbv_%u", (unsigned)vid);
+			uci_set_kv(kbuf, "bridge-vlan");
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_pvbv_%u.device", (unsigned)vid);
+			uci_set_kv(kbuf, g_bridge);
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_pvbv_%u.vlan", (unsigned)vid);
+			(void)snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)vid);
+			uci_set_kv(kbuf, vbuf);
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_pvbv_%u.ports", (unsigned)vid);
+			uci_del_k(kbuf);
+			if (uplink_if[0] && zwrt_is_safe_ifname(uplink_if)) {
+				(void)snprintf(vbuf, sizeof(vbuf), "%.15s:%s", uplink_if,
+					       (vid == mgmt_vid) ? "u*" : "t");
+				uci_add_list_kv(kbuf, vbuf);
+				up_added = true;
+			}
+			for (i = 0U; i < (size_t)pv->port_count; ++i) {
+				const struct zmesh_wire_ac_port_vlan *pe = &pv->ports[i];
+				uint16_t eff_pvid = pe->pvid ? pe->pvid : mgmt_vid;
+
+				if (up_added && strcmp(resolved_if[i], uplink_if) == 0)
+					continue;
+				if ((pe->mode == 0U && vid == mgmt_vid) ||
+				    (pe->mode != 0U && eff_pvid == vid)) {
+					(void)snprintf(vbuf, sizeof(vbuf), "%.15s:u*", resolved_if[i]);
+					uci_add_list_kv(kbuf, vbuf);
+				} else if (pe->mode == 2U) {
+					for (j = 0U; j < (size_t)pe->tagged_count; ++j) {
+						if (pe->tagged_vids[j] == vid) {
+							(void)snprintf(vbuf, sizeof(vbuf), "%.15s:t",
+								       resolved_if[i]);
+							uci_add_list_kv(kbuf, vbuf);
+							break;
+						}
+					}
+				}
+			}
+		}
+		{
+			char *av_commit[4] = { "/sbin/uci", "commit", "network", NULL };
+			char *av_reload[3] = { "/etc/init.d/network", "reload", NULL };
+			uci_run(av_commit);
+			if (g_uci_failed)
+				return ZMESH_ERR_IO;
+			spawn_exec_detached(av_reload);
+		}
+	}
+
+	dm_sec = g_deadman_override ? g_deadman_override : 60U;
+	if (!g_dry_run && pv->tx_id != 0U)
+		spawn_2pc_deadman(pv->tx_id, dm_sec, token);
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz,
+			       "zwrt: applied port_vlan ports=%u vids=%zu uplink=%s",
+			       (unsigned)pv->port_count, vid_cnt,
+			       uplink_if[0] ? uplink_if : "none");
+	return ZMESH_OK;
+}
+
+/* AC_VAP_PLAN has no MAC list. A later plan replaces whole sections, so
+ * recover the active controller list before deleting them. Ignore unmarked
+ * (local) filters and never copy a list across radios or onto a tagged VLAN.
+ */
+static bool read_radio_acl(const char *dev, size_t n_if, struct zmesh_wsc_acl *acl)
+{
+	const struct zwrt_iface_cfg *src = NULL;
+	char key[80], mark[20], *token, *save;
+	char *argv[] = { "uci", "-q", "get", key, NULL };
+	size_t i;
+
+	memset(acl, 0, sizeof(*acl));
+	for (i = 0U; i < n_if; ++i) {
+		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
+
+		if (!is_lan_ap(vi) || strcmp(dev, vi->device) != 0)
+			continue;
+		if (!vi->ac_managed) {
+			src = vi;
+			break;
+		}
+		if (!src && vi->acl[0])
+			src = vi;
+	}
+	if (!src || !src->acl[0])
+		return true;
+	(void)snprintf(key, sizeof(key), "wireless.%.31s.macfilter", src->uci_name);
+	if (run_exec_capture(argv, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+		return false;
+	g_cmd_buf[strcspn(g_cmd_buf, "\r\n")] = '\0';
+	if (strcmp(g_cmd_buf, "allow") == 0)
+		acl->policy = ZMESH_WSC_ACL_ALLOW;
+	else if (strcmp(g_cmd_buf, "deny") == 0)
+		acl->policy = ZMESH_WSC_ACL_DENY;
+	else
+		return false;
+
+	(void)snprintf(key, sizeof(key), "wireless.%.31s.maclist", src->uci_name);
+	if (run_exec_capture(argv, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+		return false;
+	for (token = strtok_r(g_cmd_buf, " \t\r\n", &save); token;
+	     token = strtok_r(NULL, " \t\r\n", &save)) {
+		if (acl->count == ZMESH_WSC_MAX_ACL || strlen(token) != 17U ||
+		    !zmesh_parse_mac(token, acl->macs[acl->count]))
+			return false;
+		acl->count++;
+	}
+	acl_mark(acl, mark);
+	acl->present = strcmp(src->acl, mark) == 0;
+	return acl->present;
+}
+
+/* Rebuilding a section discards both the user's MAC filter and the one
+ * hidden by write_acl(). Restore only the exact same managed profile.
+ * The old export is complete even when the radio inventory was full. */
+static __attribute__((noinline)) bool
+restore_vap_filter(const char *old, const char *sec, const char *dev,
+		   const struct zmesh_wire_ac_vap *vp, bool controller_acl)
+{
+	char header[72], net[24], line[256], key[32], val[256], op[16], dst[80];
+	const char *p, *start, *src;
+	bool managed = false, ap = false, device = false, ssid = false;
+	bool network = false, marked = false;
+	unsigned int pass, networks = 0U;
+
+	(void)snprintf(header, sizeof(header), "\nconfig wifi-iface '%s'\n", sec);
+	start = strstr(old, header);
+	if (!start)
+		return true;
+	start += strlen(header);
+	if (vp->vlan_id)
+		(void)snprintf(net, sizeof(net), "zmesh_vlan_%u", (unsigned)vp->vlan_id);
+	else
+		(void)snprintf(net, sizeof(net), "lan");
+
+	/* UCI can put the identity and controller mark after the list. */
+	for (pass = 0U; pass < 2U; ++pass) {
+		src = marked ? "zmesh_acl_" : "";
+		for (p = start; *p == '\t'; ) {
+			size_t n = strcspn(p, "\n");
+			const char *opt;
+			if (n >= sizeof(line))
+				return false;
+			memcpy(line, p, n);
+			line[n] = '\0';
+			p += n;
+			if (*p)
+				++p;
+			if (sscanf(line, "%15s %31s %255[^\n]", op, key, val) != 3)
+				continue;
+			strip_quotes(val);
+			if (!pass) {
+				if (!strcmp(key, "network")) {
+					/* One list entry and a scalar select the same network. */
+					network = ++networks == 1U && !strcmp(val, net);
+					continue;
+				}
+				if (strcmp(op, "option") != 0)
+					continue;
+				if (!strcmp(key, "zmesh_managed")) managed = !strcmp(val, "1");
+				if (!strcmp(key, "mode")) ap = !strcmp(val, "ap");
+				if (!strcmp(key, "device")) device = !strcmp(val, dev);
+				if (!strcmp(key, "ssid")) ssid = !strcmp(val, vp->ssid);
+				if (!strcmp(key, "zmesh_acl")) marked = val[0] != '\0';
+				continue;
+			}
+			if (strncmp(key, src, strlen(src)))
+				continue;
+			opt = key + strlen(src);
+			if (strcmp(opt, "macfilter") && strcmp(opt, "maclist"))
+				continue;
+			if (!is_safe_uci_val(val) || strlen(val) > 90U)
+				return false;
+			(void)snprintf(dst, sizeof(dst), "wireless.%.31s.%s%.9s",
+				       sec, controller_acl ? "zmesh_acl_" : "", opt);
+			if (!strcmp(op, "list"))
+				uci_add_list_kv(dst, val);
+			else
+				uci_set_kv(dst, val);
+		}
+		if (!managed || !ap || !device || !network || !ssid)
+			break;
+	}
+	return true;
+}
+
+static bool ac_vap_on_radio(const struct zmesh_wire_ac_vap *vp, size_t r, size_t n_rad)
+{
+	uint8_t mask = vp->band_mask;
+
+	if ((mask & 0x04U) != 0U)
+		mask |= 0x02U;
+	return radio_matches_band_mask(g_radios[r].uci_name, n_rad, mask);
+}
+
+static __attribute__((noinline)) zmesh_err_t
+zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
+		       char *log_buf, size_t log_sz)
+{
+	static struct zmesh_wsc_acl saved_acl[ZMESH_MAX_RADIOS];
+	size_t n_rad = 0U, n_if = 0U, r, k;
+	uint16_t tagged_vids[ZMESH_WIRE_MAX_AC_VAPS];
+	size_t n_tvid = 0U, emitted = 0U;
+	uint16_t dm_sec;
+	char token[64];
+
+	if (!plan || plan->vap_count > ZMESH_WIRE_MAX_AC_VAPS)
+		return ZMESH_ERR_INVAL;
+	for (k = 0U; k < (size_t)plan->vap_count; ++k) {
+		const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
+		if (!vp->ssid[0] || !is_safe_uci_val(vp->ssid) || !is_safe_uci_val(vp->passphrase))
+			return ZMESH_ERR_INVAL;
+		if (vp->vlan_id == 1U || vp->vlan_id > 4094U)
+			return ZMESH_ERR_INVAL;
+		if (vp->vlan_id >= 2U)
+			zwrt_add_unique_vid(tagged_vids, &n_tvid, ZMESH_WIRE_MAX_AC_VAPS, vp->vlan_id);
+	}
+
+	parse_wireless_uci(&n_rad, &n_if);
+	if (!no_commands()) {
+		for (r = 0U; r < n_rad; ++r) {
+			for (k = 0U; k < (size_t)plan->vap_count; ++k) {
+				const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
+
+				if (vp->vlan_id || !ac_vap_on_radio(vp, r, n_rad))
+					continue;
+				if (!read_radio_acl(g_radios[r].uci_name, n_if, &saved_acl[r])) {
+					if (log_buf && log_sz)
+						(void)snprintf(log_buf, log_sz, "zwrt: cannot read MAC list for %s",
+							       g_radios[r].uci_name);
+					return ZMESH_ERR_IO;
+				}
+				break;
+			}
+		}
+	}
+	/* Nothing below uses the capture buffer until the sections are rebuilt. */
+	if (plan->vap_count && !no_commands()) {
+		char *av[] = { "uci", "-q", "export", "wireless", NULL };
+
+		if (run_exec_capture(av, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+			return ZMESH_ERR_IO;
+	}
+	zwrt_arm_ac_2pc_snapshot(plan->tx_id, token);
+
+	if (no_commands()) {
+		char net_path[256], wifi_path[256];
+		size_t noff, woff;
+		FILE *fp;
+
+		if (g_dry_run)
+			return ZMESH_OK;
+		build_path(net_path, sizeof(net_path), "/etc/config/network");
+		noff = zwrt_strip_uci_prefix_sections(net_path, "zmesh_vlan_", "zmesh_vapbv_",
+						      g_zwrt_ac_net_buf, sizeof(g_zwrt_ac_net_buf));
+		for (k = 0U; k < n_tvid; ++k) {
+			uint16_t vid = tagged_vids[k];
+			noff += (size_t)snprintf(g_zwrt_ac_net_buf + noff,
+						 sizeof(g_zwrt_ac_net_buf) - noff,
+						 "\nconfig bridge-vlan 'zmesh_vapbv_%u'\n"
+						 "\toption device '%s'\n"
+						 "\toption vlan '%u'\n",
+						 (unsigned)vid, g_bridge, (unsigned)vid);
+			if (g_uplink_if[0] && zwrt_is_safe_ifname(g_uplink_if))
+				noff += (size_t)snprintf(g_zwrt_ac_net_buf + noff,
+							 sizeof(g_zwrt_ac_net_buf) - noff,
+							 "\tlist ports '%s:t'\n", g_uplink_if);
+			noff += (size_t)snprintf(g_zwrt_ac_net_buf + noff,
+						 sizeof(g_zwrt_ac_net_buf) - noff,
+						 "\nconfig interface 'zmesh_vlan_%u'\n"
+						 "\toption proto 'none'\n"
+						 "\toption device '%s.%u'\n",
+						 (unsigned)vid, g_bridge, (unsigned)vid);
+		}
+		if (n_tvid > 0U || access(net_path, F_OK) == 0) {
+			fp = fopen(net_path, "wb");
+			if (!fp)
+				return ZMESH_ERR_IO;
+			(void)fwrite(g_zwrt_ac_net_buf, 1U, noff, fp);
+			if (fclose(fp) != 0)
+				return ZMESH_ERR_IO;
+		}
+
+		build_path(wifi_path, sizeof(wifi_path), "/etc/config/wireless");
+		woff = zwrt_strip_uci_prefix_sections(wifi_path, "zmesh_ac_", NULL,
+						      g_zwrt_ac_wifi_buf, sizeof(g_zwrt_ac_wifi_buf));
+		for (r = 0U; r < n_rad; ++r) {
+			for (k = 0U; k < (size_t)plan->vap_count; ++k) {
+				const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
+				const char *enc;
+				char net_name[24], md_s[8], kh[33] = "";
+				uint16_t mdid;
+				bool can_ft, is_sae;
+
+				if (!ac_vap_on_radio(vp, r, n_rad))
+					continue;
+				enc = zwrt_ac_akm_enc(vp->akm_mask, vp->passphrase);
+				if (vp->vlan_id >= 2U)
+					(void)snprintf(net_name, sizeof(net_name), "zmesh_vlan_%u",
+						       (unsigned)vp->vlan_id);
+				else
+					(void)snprintf(net_name, sizeof(net_name), "lan");
+
+				mdid = vp->mdid ? vp->mdid : (uint16_t)(0x5A00U ^ vp->vlan_id ^ vp->slot_idx);
+				(void)snprintf(md_s, sizeof(md_s), "%04x", (unsigned)mdid);
+				can_ft = ((vp->vap_flags & ZMESH_VAP_F_11R) != 0U) &&
+					 strcmp(enc, "none") != 0 && strlen(vp->passphrase) >= 8U;
+				is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+				if (can_ft && is_sae)
+					(void)zmesh_derive_ft_kh_key(vp->passphrase, mdid, vp->ssid, kh);
+
+				woff += (size_t)snprintf(
+					g_zwrt_ac_wifi_buf + woff, sizeof(g_zwrt_ac_wifi_buf) - woff,
+					"\nconfig wifi-iface 'zmesh_ac_r%zu_s%u'\n"
+					"\toption device '%s'\n"
+					"\toption mode 'ap'\n"
+					"\toption network '%s'\n"
+					"\toption ssid '%s'\n"
+					"\toption encryption '%s'\n"
+					"\toption hidden '%u'\n"
+					"\toption isolate '%u'\n"
+					"\toption ieee80211k '%u'\n"
+					"\toption bss_transition '%u'\n"
+					"\toption ieee80211r '%u'\n"
+					"\toption zmesh_managed '1'\n",
+					r, (unsigned)vp->slot_idx, g_radios[r].uci_name,
+					net_name, vp->ssid, enc,
+					(vp->vap_flags & 0x01U) ? 1U : 0U,
+					(vp->vap_flags & ZMESH_VAP_F_L2_ISOLATE) ? 1U : 0U,
+					(vp->vap_flags & ZMESH_VAP_F_11K) ? 1U : 0U,
+					(vp->vap_flags & ZMESH_VAP_F_11V) ? 1U : 0U,
+					can_ft ? 1U : 0U);
+				if (strcmp(enc, "none") != 0 && vp->passphrase[0])
+					woff += (size_t)snprintf(g_zwrt_ac_wifi_buf + woff,
+								 sizeof(g_zwrt_ac_wifi_buf) - woff,
+								 "\toption key '%s'\n", vp->passphrase);
+				if (vp->max_sta > 0U)
+					woff += (size_t)snprintf(g_zwrt_ac_wifi_buf + woff,
+								 sizeof(g_zwrt_ac_wifi_buf) - woff,
+								 "\toption maxassoc '%u'\n",
+								 (unsigned)vp->max_sta);
+				if (can_ft) {
+					woff += (size_t)snprintf(
+						g_zwrt_ac_wifi_buf + woff,
+						sizeof(g_zwrt_ac_wifi_buf) - woff,
+						"\toption mobility_domain '%s'\n"
+						"\toption ft_over_ds '0'\n"
+						"\toption ft_psk_generate_local '%u'\n",
+						md_s, is_sae ? 0U : 1U);
+					if (is_sae && kh[0])
+						woff += (size_t)snprintf(
+							g_zwrt_ac_wifi_buf + woff,
+							sizeof(g_zwrt_ac_wifi_buf) - woff,
+							"\tlist r0kh 'ff:ff:ff:ff:ff:ff,*,%s'\n"
+							"\tlist r1kh '00:00:00:00:00:00,00:00:00:00:00:00,%s'\n",
+							kh, kh);
+				}
+				emitted++;
+			}
+		}
+		fp = fopen(wifi_path, "wb");
+		if (!fp)
+			return ZMESH_ERR_IO;
+		(void)fwrite(g_zwrt_ac_wifi_buf, 1U, woff, fp);
+		if (fclose(fp) != 0)
+			return ZMESH_ERR_IO;
+	} else {
+		g_uci_failed = false;
+		for (k = 0U; k < n_tvid; ++k) {
+			uint16_t vid = tagged_vids[k];
+			char kbuf[80], vbuf[40];
+
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vapbv_%u", (unsigned)vid);
+			uci_set_kv(kbuf, "bridge-vlan");
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vapbv_%u.device", (unsigned)vid);
+			uci_set_kv(kbuf, g_bridge);
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vapbv_%u.vlan", (unsigned)vid);
+			(void)snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)vid);
+			uci_set_kv(kbuf, vbuf);
+			if (g_uplink_if[0] && zwrt_is_safe_ifname(g_uplink_if)) {
+				(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vapbv_%u.ports",
+					       (unsigned)vid);
+				uci_del_k(kbuf);
+				(void)snprintf(vbuf, sizeof(vbuf), "%.15s:t", g_uplink_if);
+				uci_add_list_kv(kbuf, vbuf);
+			}
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vlan_%u", (unsigned)vid);
+			uci_set_kv(kbuf, "interface");
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vlan_%u.proto", (unsigned)vid);
+			uci_set_kv(kbuf, "none");
+			(void)snprintf(kbuf, sizeof(kbuf), "network.zmesh_vlan_%u.device", (unsigned)vid);
+			(void)snprintf(vbuf, sizeof(vbuf), "%.15s.%u", g_bridge, (unsigned)vid);
+			uci_set_kv(kbuf, vbuf);
+		}
+		for (r = 0U; r < n_rad; ++r) {
+			for (k = 0U; k < 8U; ++k) {
+				char kbuf[64];
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.zmesh_ac_r%zu_s%zu", r, k);
+				uci_del_k(kbuf);
+			}
+		}
+		g_uci_failed = false;
+		for (r = 0U; r < n_rad; ++r) {
+			for (k = 0U; k < (size_t)plan->vap_count; ++k) {
+				const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
+				const char *enc;
+				char sec[40], kbuf[80], vbuf[80], md_s[8], kh[33] = "";
+				uint16_t mdid;
+				bool can_ft, is_sae;
+
+				if (!ac_vap_on_radio(vp, r, n_rad))
+					continue;
+				enc = zwrt_ac_akm_enc(vp->akm_mask, vp->passphrase);
+
+				(void)snprintf(sec, sizeof(sec), "zmesh_ac_r%zu_s%u",
+					       r, (unsigned)vp->slot_idx);
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s", sec);
+				uci_set_kv(kbuf, "wifi-iface");
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.device", sec);
+				uci_set_kv(kbuf, g_radios[r].uci_name);
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.mode", sec);
+				uci_set_kv(kbuf, "ap");
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.network", sec);
+				if (vp->vlan_id >= 2U) {
+					(void)snprintf(vbuf, sizeof(vbuf), "zmesh_vlan_%u",
+						       (unsigned)vp->vlan_id);
+					uci_set_kv(kbuf, vbuf);
+				} else {
+					uci_set_kv(kbuf, "lan");
+				}
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.ssid", sec);
+				uci_set_kv(kbuf, vp->ssid);
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.encryption", sec);
+				uci_set_kv(kbuf, enc);
+				if (strcmp(enc, "none") != 0 && vp->passphrase[0]) {
+					(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.key", sec);
+					uci_set_kv(kbuf, vp->passphrase);
+				}
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.hidden", sec);
+				uci_set_kv(kbuf, (vp->vap_flags & 0x01U) ? "1" : "0");
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.isolate", sec);
+				uci_set_kv(kbuf, (vp->vap_flags & ZMESH_VAP_F_L2_ISOLATE) ? "1" : "0");
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.ieee80211k", sec);
+				uci_set_kv(kbuf, (vp->vap_flags & ZMESH_VAP_F_11K) ? "1" : "0");
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.bss_transition", sec);
+				uci_set_kv(kbuf, (vp->vap_flags & ZMESH_VAP_F_11V) ? "1" : "0");
+				if (vp->max_sta > 0U) {
+					(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.maxassoc", sec);
+					(void)snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)vp->max_sta);
+					uci_set_kv(kbuf, vbuf);
+				}
+				mdid = vp->mdid ? vp->mdid : (uint16_t)(0x5A00U ^ vp->vlan_id ^ vp->slot_idx);
+				(void)snprintf(md_s, sizeof(md_s), "%04x", (unsigned)mdid);
+				can_ft = ((vp->vap_flags & ZMESH_VAP_F_11R) != 0U) &&
+					 strcmp(enc, "none") != 0 && strlen(vp->passphrase) >= 8U;
+				is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.ieee80211r", sec);
+				uci_set_kv(kbuf, can_ft ? "1" : "0");
+				if (can_ft) {
+					(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.mobility_domain", sec);
+					uci_set_kv(kbuf, md_s);
+					(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.ft_over_ds", sec);
+					uci_set_kv(kbuf, "0");
+					(void)snprintf(kbuf, sizeof(kbuf),
+						       "wireless.%s.ft_psk_generate_local", sec);
+					uci_set_kv(kbuf, is_sae ? "0" : "1");
+					if (is_sae &&
+					    zmesh_derive_ft_kh_key(vp->passphrase, mdid, vp->ssid, kh)) {
+						(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.r0kh", sec);
+						(void)snprintf(vbuf, sizeof(vbuf), "ff:ff:ff:ff:ff:ff,*,%s", kh);
+						uci_add_list_kv(kbuf, vbuf);
+						(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.r1kh", sec);
+						(void)snprintf(vbuf, sizeof(vbuf),
+							       "00:00:00:00:00:00,00:00:00:00:00:00,%s", kh);
+						uci_add_list_kv(kbuf, vbuf);
+					}
+				}
+				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.zmesh_managed", sec);
+				uci_set_kv(kbuf, "1");
+				if (!vp->vlan_id && saved_acl[r].present)
+					write_acl(sec, false, &saved_acl[r]);
+				if (!restore_vap_filter(g_cmd_buf, sec, g_radios[r].uci_name, vp,
+							!vp->vlan_id && saved_acl[r].present))
+					g_uci_failed = true;
+				emitted++;
+			}
+		}
+		if (n_tvid > 0U) {
+			char *av_nc[4] = { "/sbin/uci", "commit", "network", NULL };
+			char *av_nr[3] = { "/etc/init.d/network", "reload", NULL };
+			uci_run(av_nc);
+			spawn_exec_detached(av_nr);
+		}
+		if (!uci_commit_wireless() || g_uci_failed)
+			return ZMESH_ERR_IO;
+		{
+			char *av_wr[3] = { ZWRT_WIFI_CMD, "reload", NULL };
+			spawn_exec_detached(av_wr);
+			live_expire();
+		}
+	}
+
+	dm_sec = g_deadman_override ? g_deadman_override : 60U;
+	if (!g_dry_run && plan->tx_id != 0U)
+		spawn_2pc_deadman(plan->tx_id, dm_sec, token);
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz,
+			       "zwrt: applied ac_vap_plan vaps=%u emitted=%zu tagged_vids=%zu",
+			       (unsigned)plan->vap_count, emitted, n_tvid);
+	return ZMESH_OK;
+}
+
+static __attribute__((noinline)) zmesh_err_t
+zwrt_apply_ac_qos_limit(const struct zmesh_ext_ac_qos_limit_msg *qos,
+			char *log_buf, size_t log_sz)
+{
+	char qpath[160], mac_s[18], ul_s[24], dl_s[24];
+	FILE *fp;
+
+	if (!qos || qos->scope > 2U)
+		return ZMESH_ERR_INVAL;
+
+	zmesh_format_mac(qos->sta_mac, mac_s);
+	(void)mkdir(g_work_dir, 0755);
+	(void)snprintf(qpath, sizeof(qpath), "%.95s/ac-qos.conf", g_work_dir);
+	if (!g_dry_run) {
+		fp = fopen(qpath, "wb");
+		if (!fp)
+			return ZMESH_ERR_IO;
+		fprintf(fp, "tx_id=%u\nscope=%u\nvap_slot=%u\nsta_mac=%s\nul_kbps=%u\ndl_kbps=%u\n",
+			(unsigned)qos->tx_id, (unsigned)qos->scope, (unsigned)qos->vap_slot,
+			mac_s, (unsigned)qos->ul_kbps, (unsigned)qos->dl_kbps);
+		if (fclose(fp) != 0)
+			return ZMESH_ERR_IO;
+	}
+
+	if (!no_commands() && access("/usr/libexec/zmesh/10-ac-ratelimit.sh", X_OK) == 0) {
+		(void)snprintf(ul_s, sizeof(ul_s), "%u", (unsigned)qos->ul_kbps);
+		(void)snprintf(dl_s, sizeof(dl_s), "%u", (unsigned)qos->dl_kbps);
+		if (qos->scope == 2U) {
+			char *av[7] = { "/usr/libexec/zmesh/10-ac-ratelimit.sh",
+					"apply-sta", g_bridge, mac_s, ul_s, dl_s, NULL };
+			(void)run_exec_sync(av);
+		} else {
+			char *av[6] = { "/usr/libexec/zmesh/10-ac-ratelimit.sh",
+					(qos->ul_kbps == 0U && qos->dl_kbps == 0U) ? "clear" : "apply-if",
+					g_bridge, ul_s, dl_s, NULL };
+			(void)run_exec_sync(av);
+		}
+	}
+
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz,
+			       "zwrt: applied qos scope=%u ul=%u dl=%u",
+			       (unsigned)qos->scope, (unsigned)qos->ul_kbps,
+			       (unsigned)qos->dl_kbps);
+	return ZMESH_OK;
+}
+
+static bool ext_htmode_safe(const char *s)
+{
+	const char *p;
+
+	if (!s || !s[0] || strlen(s) > 15U)
+		return false;
+	for (p = s; *p; ++p) {
+		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-')
+			return false;
+	}
+	return true;
+}
+
+static __attribute__((noinline)) zmesh_err_t
+zwrt_apply_ext_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
+			 char *log_buf, size_t log_sz)
+{
+	size_t n_rad = 0U, n_if = 0U, i;
+	struct zwrt_radio_cfg *r = NULL;
+	bool changed = false;
+	char key_buf[96], val_buf[16];
+
+	if (!cfg || cfg->band_bit > 2U)
+		return ZMESH_ERR_INVAL;
+	parse_wireless_uci(&n_rad, &n_if);
+	for (i = 0U; i < n_rad && i < ZMESH_MAX_RADIOS; ++i) {
+		if (g_radios[i].band == cfg->band_bit) {
+			r = &g_radios[i];
+			break;
+		}
+	}
+	if (!r || !r->uci_name[0]) {
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz, "zwrt: no radio on band %u",
+				       (unsigned)cfg->band_bit);
+		return ZMESH_ERR_NOENT;
+	}
+	if ((cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) &&
+	    cfg->htmode[0] != '\0' && strcmp(cfg->htmode, "auto") != 0 &&
+	    !ext_htmode_safe(cfg->htmode))
+		return ZMESH_ERR_INVAL;
+	if ((cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) && cfg->power_dbm > 30U)
+		return ZMESH_ERR_INVAL;
+
+	if (no_commands()) {
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz, "zwrt: ext_radio_cfg dry band=%u",
+				       (unsigned)cfg->band_bit);
+		return ZMESH_OK;
+	}
+
+	g_uci_failed = false;
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_CHANNEL) {
+		(void)snprintf(key_buf, sizeof(key_buf), "wireless.%s.channel", r->uci_name);
+		if (cfg->channel == 0U) {
+			uci_set_kv(key_buf, "auto");
+		} else {
+			(void)snprintf(val_buf, sizeof(val_buf), "%u", (unsigned)cfg->channel);
+			uci_set_kv(key_buf, val_buf);
+		}
+		changed = true;
+	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) {
+		(void)snprintf(key_buf, sizeof(key_buf), "wireless.%s.htmode", r->uci_name);
+		if (cfg->htmode[0] == '\0' || strcmp(cfg->htmode, "auto") == 0)
+			uci_del_k(key_buf);
+		else
+			uci_set_kv(key_buf, cfg->htmode);
+		changed = true;
+	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) {
+		(void)snprintf(key_buf, sizeof(key_buf), "wireless.%s.txpower", r->uci_name);
+		if (cfg->power_dbm == 0U)
+			uci_del_k(key_buf);
+		else {
+			(void)snprintf(val_buf, sizeof(val_buf), "%u", (unsigned)cfg->power_dbm);
+			uci_set_kv(key_buf, val_buf);
+		}
+		changed = true;
+	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_DISABLED) {
+		(void)snprintf(key_buf, sizeof(key_buf), "wireless.%s.disabled", r->uci_name);
+		if (cfg->disabled)
+			uci_set_kv(key_buf, "1");
+		else
+			uci_del_k(key_buf);
+		changed = true;
+	}
+	if (changed) {
+		char *av_commit[4] = { "/sbin/uci", "commit", "wireless", NULL };
+		char *av_reload[3] = { ZWRT_WIFI_CMD, "reload", NULL };
+		uci_run(av_commit);
+		if (g_uci_failed)
+			return ZMESH_ERR_IO;
+		spawn_exec_detached(av_reload);
+	}
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "zwrt: ext_radio_cfg band=%u mask=0x%02x",
+			       (unsigned)cfg->band_bit, (unsigned)cfg->mask);
+	return ZMESH_OK;
+}
+
 static const struct zmesh_agent_backend_ops g_zwrt_ops = {
-	.id              = "zwrt",
-	.name            = "ZWRT OpenWrt 25.12 (mac80211/mt76)",
-	.probe_radio     = zwrt_probe_radio,
-	.apply_intent    = zwrt_apply_intent,
-	.send_btm        = zwrt_send_btm,
-	.rollback        = zwrt_rollback,
-	.probe_radios    = zwrt_probe_radios,
-	.collect_stas    = zwrt_collect_stas,
-	.preempt         = NULL,
-	.confirm_2pc     = zwrt_confirm_2pc,
-	.flush_sta       = zwrt_flush_sta,
-	.assoc_ctrl      = zwrt_assoc_ctrl,
-	.detect_backhaul = zwrt_detect_backhaul,
-	.probe_ports     = zwrt_probe_ports,
-	.load_roam       = zwrt_load_roam,
-	.radio_cfg       = true,
-	.mac_acl         = true,
-	.radio_cfg_due   = zwrt_radio_cfg_due,
-	.sync_neighbors  = zwrt_sync_neighbors
+	.id                 = "zwrt",
+	.name               = "ZWRT OpenWrt 25.12 (mac80211/mt76)",
+	.probe_radio        = zwrt_probe_radio,
+	.apply_intent       = zwrt_apply_intent,
+	.send_btm           = zwrt_send_btm,
+	.rollback           = zwrt_rollback,
+	.probe_radios       = zwrt_probe_radios,
+	.collect_stas       = zwrt_collect_stas,
+	.preempt            = NULL,
+	.confirm_2pc        = zwrt_confirm_2pc,
+	.flush_sta          = zwrt_flush_sta,
+	.assoc_ctrl         = zwrt_assoc_ctrl,
+	.detect_backhaul    = zwrt_detect_backhaul,
+	.probe_ports        = zwrt_probe_ports,
+	.load_roam          = zwrt_load_roam,
+	.radio_cfg          = true,
+	.mac_acl            = true,
+	.radio_cfg_due      = zwrt_radio_cfg_due,
+	.sync_neighbors     = zwrt_sync_neighbors,
+	.apply_ac_vap_plan  = zwrt_apply_ac_vap_plan,
+	.apply_ac_port_vlan = zwrt_apply_ac_port_vlan,
+	.apply_ac_qos_limit = zwrt_apply_ac_qos_limit,
+	.apply_ext_radio_cfg = zwrt_apply_ext_radio_cfg
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_zwrt_ops(void)
