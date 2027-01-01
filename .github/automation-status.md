@@ -4,7 +4,7 @@
 
 | 项目 | 值 |
 | --- | --- |
-| 最近运行 | 2026-12-25 11:56 UTC |
-| 触发方式 | workflow_dispatch |
-| 运行记录 | https://github.com/xiaodandaodao/ZWRT/actions/runs/51781154575 |
-| 基线提交 | 7408b3d7771101433c3a7e891aedfef85471df9a |
+| 最近运行 | 2027-01-01 11:16 UTC |
+| 触发方式 | schedule |
+| 运行记录 | https://github.com/xiaodandaodao/ZWRT/actions/runs/53130745746 |
+| 基线提交 | 2f7cc1e07d921efb67ae2e47bb152098be6f9491 |
